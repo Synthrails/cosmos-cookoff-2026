@@ -1,0 +1,32 @@
+# Grounding pipeline configuration
+# Model IDs and inference parameters for each perception component
+
+qwen_grounder:
+  model_id: "Qwen/Qwen3-VL-8B-Instruct"
+  dtype: "bfloat16"
+  max_new_tokens: 1024
+  max_pixels: 589824  # 768*768
+  min_pixels: 65536   # 256*256
+  retry_on_failure: true
+
+sam_segmenter:
+  model_id: "facebook/sam3"
+  threshold: 0.5
+  mask_threshold: 0.5
+
+depth_estimator:
+  model_id: "apple/DepthPro-hf"
+  dtype: "float32"
+
+pipeline:
+  # Which camera to use for grounded observations
+  # null = use all cameras, or specify e.g. "observation.images.cam_0"
+  camera: null
+  # Depth colormap for final grounded observation
+  depth_colormap: "turbo"
+  # Depth range clipping (meters). null = auto from data
+  depth_min: null
+  depth_max: null
+  # Output image size for grounded observations
+  output_height: 480
+  output_width: 640

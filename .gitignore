@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Data and outputs
+/data/
+/outputs/
+/checkpoints/
+
+# Model weights and large files
+*.pt
+*.pth
+*.safetensors
+*.npy
+*.npz
+*.bin
+
+# Experiment tracking
+wandb/
+
+# Environment and secrets
+.env
+.env.local
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE and tools
+.claude/
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
