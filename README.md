@@ -11,12 +11,14 @@ RGB Frame + Task Instruction
 ┌──────────────────┐
 │  Qwen3-VL (8B)   │  → Detect objects by role (Effector / Target / Receptacle)
 │  Object Grounder  │     Output: bounding boxes in pixel coords
+│  (2B or 8B)       │     2B: ~3s, 8B: ~5s per frame
 └────────┬─────────┘
          │
          ▼
 ┌──────────────────┐
-│  SAM3             │  → Precise instance segmentation from boxes
-│  Segmenter        │     Output: per-object binary masks
+│  SAM3             │  → Precise instance segmentation
+│  Segmenter or     │     per_frame: box-prompted (2-3s/frame)
+│  SAM3 Video       │     tracking: text-prompted streaming (0.1-0.3s/frame)
 └────────┬─────────┘
          │
          ▼
@@ -45,6 +47,76 @@ RGB Frame + Task Instruction
 
 GPU memory is managed by loading/unloading models sequentially (~24 GB peak) or keeping all loaded (~40 GB).
 
+## Observation Modes
+
+The pipeline supports two observation modes, configurable via `observation_mode` in `config/pipeline.yaml` or `--observation_mode` on the CLI:
+
+### `depth_only` (default)
+
+The grounded observation is a single colorized masked depth image. All RGB information is discarded — the model sees only depth structure of task-relevant objects.
+
+```
+┌────────────────────────┐
+│                        │
+│   Colorized Masked     │
+│   Depth (turbo)        │
+│   [H, W, 3]            │
+│                        │
+└────────────────────────┘
+```
+
+### `hybrid`
+
+A side-by-side composite with grounded depth on the left and original RGB on the right. Both halves are resized to fit the same `[H, W, 3]` output dimensions, so nothing downstream changes.
+
+```
+┌────────────┬───────────┐
+│            │           │
+│  Colorized │  Original │
+│  Masked    │  RGB      │
+│  Depth     │  Image    │
+│  [H, W//2] │  [H, W//2]│
+│            │           │
+└────────────┴───────────┘
+         [H, W, 3]
+```
+
+This preserves texture and appearance cues (e.g., distinguishing a crinkly bag from a smooth apple) while still providing grounded depth for spatial reasoning.
+
+## Segmentation Modes
+
+The pipeline supports two segmentation modes, configurable via `segmentation_mode` in `config/pipeline.yaml` or `--segmentation_mode` on the CLI:
+
+### `per_frame` (default)
+
+Runs Qwen3-VL + SAM3 independently on every frame. Most accurate but slowest (~10s/frame).
+
+### `tracking`
+
+Runs Qwen3-VL on keyframes only, then uses SAM3 Video to stream masks across all frames. ~3-5x faster for preprocessing.
+
+| | Per-Frame | Tracking (keyframe_interval=30) |
+|---|---|---|
+| Qwen calls/camera | Every frame | ~1/30 frames (keyframes only) |
+| SAM cost/frame | ~2-3s (full encode+decode) | ~0.1-0.3s (streaming decoder) |
+| Depth Pro | ~3s/frame | ~3s/frame (unchanged) |
+| **Estimated total (7402 frames)** | ~62 hours | ~8-12 hours |
+
+SAM3 Video uses text-prompted tracking — object names from Qwen keyframes are passed as text prompts, allowing SAM3 to detect objects as they enter the frame (important for wrist cameras).
+
+### Camera Types
+
+Cameras can be classified as `static` (fixed viewpoint) or `wrist` (moving with the robot arm). Wrist cameras benefit from more frequent re-detection since objects enter/exit the frame:
+
+```yaml
+tracking:
+  keyframe_interval: 30          # Static cameras: every 30 frames
+  wrist_keyframe_interval: 15    # Wrist cameras: every 15 frames
+  camera_types:
+    cam_0: "static"
+    cam_4: "wrist"
+```
+
 ## Project Structure
 
 ```
@@ -54,9 +126,10 @@ grounded_vla_training/
 │   └── training.yaml            # VLA training config
 ├── perception/
 │   ├── qwen_grounder.py         # Qwen3-VL object detection + localization
-│   ├── sam_segmenter.py         # SAM3 instance segmentation
+│   ├── sam_segmenter.py         # SAM3 per-frame instance segmentation
+│   ├── sam_tracker.py           # SAM3 Video streaming tracker
 │   ├── depth_estimator.py       # Depth Pro metric depth
-│   ├── grounding_pipeline.py    # Orchestrates all three models
+│   ├── grounding_pipeline.py    # Orchestrates all models (per_frame & tracking)
 │   └── visualize.py             # Visualization utilities
 ├── training/
 │   ├── train.py                 # Main training loop (DDP, W&B, checkpointing)
@@ -117,7 +190,33 @@ python -m scripts.test_perception \
     --num_frames 3
 ```
 
-Stages can be run individually: `qwen`, `sam`, `depth`, or `full`. Outputs timestamped visualization panels to `outputs/`.
+Stages can be run individually: `qwen`, `sam`, `depth`, `full`, or `tracking`. Outputs timestamped visualization panels to `outputs/`.
+
+To test with hybrid observations (side-by-side depth + RGB):
+
+```bash
+python -m scripts.test_perception \
+    --dataset_dir /path/to/dataset \
+    --stage full \
+    --observation_mode hybrid
+```
+
+To test SAM3 Video tracking on one episode:
+
+```bash
+python -m scripts.test_perception \
+    --dataset_dir /path/to/dataset \
+    --stage tracking \
+    --episode 0 \
+    --max_frames 30
+
+# With Qwen 2B (faster grounding):
+python -m scripts.test_perception \
+    --dataset_dir /path/to/dataset \
+    --stage tracking \
+    --model_id Qwen/Qwen3-VL-2B-Instruct \
+    --max_frames 30
+```
 
 ### 4. Preprocess the Full Dataset
 
@@ -128,6 +227,31 @@ python -m scripts.preprocess_dataset \
     --dataset_dir /path/to/dataset \
     --output_dir /path/to/preprocessed \
     --config config/pipeline.yaml
+```
+
+To preprocess with hybrid observations, pass `--observation_mode hybrid` (or set it in `config/pipeline.yaml`):
+
+```bash
+python -m scripts.preprocess_dataset \
+    --dataset_dir /path/to/dataset \
+    --output_dir /path/to/preprocessed_hybrid \
+    --observation_mode hybrid
+```
+
+To preprocess with tracking mode (faster) and/or Qwen 2B:
+
+```bash
+python -m scripts.preprocess_dataset \
+    --dataset_dir /path/to/dataset \
+    --output_dir /path/to/preprocessed \
+    --segmentation_mode tracking
+
+# With Qwen 2B for even faster preprocessing:
+python -m scripts.preprocess_dataset \
+    --dataset_dir /path/to/dataset \
+    --output_dir /path/to/preprocessed \
+    --segmentation_mode tracking \
+    --model_id Qwen/Qwen3-VL-2B-Instruct
 ```
 
 This is **resumable** — if interrupted, re-run the same command and it skips already-processed frames.
@@ -168,13 +292,20 @@ Training logs (loss, LR, gradient norm, sample images) are sent to [Weights & Bi
 
 | Section | Key | Default | Description |
 |---------|-----|---------|-------------|
-| `qwen_grounder` | `model_id` | `Qwen/Qwen3-VL-8B-Instruct` | Vision-language model |
+| `qwen_grounder` | `model_id` | `Qwen/Qwen3-VL-8B-Instruct` | Vision-language model (`2B` or `8B`) |
 | | `max_pixels` | 589824 (768²) | Max input resolution |
 | `sam_segmenter` | `model_id` | `facebook/sam3` | Segmentation model |
 | | `threshold` | 0.5 | IoU threshold |
 | `depth_estimator` | `model_id` | `apple/DepthPro-hf` | Depth model |
-| `pipeline` | `depth_colormap` | `turbo` | Matplotlib colormap |
+| `pipeline` | `observation_mode` | `depth_only` | `depth_only` or `hybrid` (side-by-side depth+RGB) |
+| | `segmentation_mode` | `per_frame` | `per_frame` or `tracking` (SAM3 Video) |
+| | `depth_colormap` | `turbo` | Matplotlib colormap |
 | | `output_height/width` | 480 / 640 | Output resolution |
+| `tracking` | `keyframe_interval` | 30 | Re-run Qwen every N frames |
+| | `score_threshold` | 0.3 | Min tracking confidence |
+| | `camera_types` | (none) | Per-camera: `"static"` or `"wrist"` |
+| | `wrist_keyframe_interval` | 15 | Override interval for wrist cameras |
+| | `reset_on_object_change` | true | Reset session on re-detected object change |
 
 ### `config/training.yaml` — Training
 
@@ -230,11 +361,17 @@ Detects task-relevant objects and classifies them by role:
 
 Bounding boxes are output in Qwen's 0–1000 normalized coordinate system and converted to pixel coordinates. The model is prompted with the task instruction for context-aware detection.
 
-### SAM3 Segmenter
+### SAM3 Segmenter (per_frame mode)
 
 Converts bounding boxes into precise instance segmentation masks. Vision embeddings are computed once and reused across all objects for efficiency.
 
 **Important**: SAM3 is text-conditioned via a CLIP text encoder. Each object must be accompanied by a text prompt (e.g., `"segment the soda can"`), otherwise the model errors with *"You must specify exactly one of input_ids or text_embeds"*.
+
+### SAM3 Video Tracker (tracking mode)
+
+Streams text-prompted segmentation masks across video frames using `Sam3VideoModel`. Objects are specified by name (from Qwen keyframes) and tracked frame-by-frame with a streaming decoder (~10x faster than per-frame SAM3).
+
+The tracker automatically resets sessions when re-detected objects change at keyframe boundaries — e.g., if the robot picks up a new object mid-episode.
 
 ### Depth Pro Estimator
 
@@ -247,7 +384,10 @@ Estimates metric depth (in meters) from a single RGB image. Outputs a `[H, W]` f
 - **Sequential mode** (default): Load → process → unload each model in turn. Peak ~24 GB.
 - **Persistent mode** (`keep_all_loaded=True`): All models stay on GPU. Faster for batch processing but needs ~40 GB.
 
-Both `process(image, instruction)` and `process_batch(images, instruction)` APIs are available. Batch mode is more efficient as each model processes all images before unloading.
+Three processing APIs are available:
+- `process(image, instruction)` — single frame (per_frame mode)
+- `process_batch(images, instruction)` — multiple independent frames (per_frame mode)
+- `process_episode(frames, instruction, keyframe_interval)` — video tracking mode with Qwen keyframes + SAM3 Video streaming
 
 ## Training Details
 

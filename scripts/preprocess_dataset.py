@@ -6,6 +6,8 @@ Features:
 - Resumable: skips already-processed frames (checks output dir)
 - Fault-tolerant: logs errors, substitutes fallbacks, continues
 - Progress bar with episode, frame count, skip count, ETA
+- Supports per_frame and tracking segmentation modes
+- Fixes frame extraction for multi-episode videos (video offset from timestamps)
 
 Usage:
     python -m scripts.preprocess_dataset \
@@ -13,6 +15,12 @@ Usage:
         --output_dir /path/to/output \
         --config config/pipeline.yaml \
         --camera observation.images.cam_0
+
+    # With tracking mode (faster):
+    python -m scripts.preprocess_dataset \
+        --dataset_dir /path/to/lerobot/dataset \
+        --output_dir /path/to/output \
+        --segmentation_mode tracking
 """
 
 import argparse
@@ -115,6 +123,39 @@ def get_episode_task_index(dataset_dir: str) -> dict[int, int]:
     return episode_tasks
 
 
+def get_episode_video_offsets(dataset_dir: str, fps: float) -> dict[int, int]:
+    """Compute video start frame for each episode from timestamps.
+
+    Each camera has a single MP4 containing all episodes end-to-end.
+    Episode metadata has 'from_timestamp' indicating start time in the video.
+
+    Returns:
+        Dict mapping episode_index -> video_start_frame.
+    """
+    ep_dir = os.path.join(dataset_dir, "meta", "episodes")
+    offsets = {}
+    for parquet_file in sorted(Path(ep_dir).rglob("*.parquet")):
+        df = pq.read_table(str(parquet_file)).to_pandas()
+        for _, row in df.iterrows():
+            ep_idx = int(row["episode_index"])
+            if "from_timestamp" in row.index:
+                from_ts = float(row["from_timestamp"])
+                offsets[ep_idx] = round(from_ts * fps)
+            else:
+                # Fallback: sum lengths of prior episodes
+                offsets[ep_idx] = None
+    # Fill in any missing offsets by summing prior episode lengths
+    if any(v is None for v in offsets.values()):
+        episodes = get_episode_boundaries(dataset_dir)
+        cumulative = 0
+        for ep in episodes:
+            ep_idx = ep["episode_index"]
+            if offsets.get(ep_idx) is None:
+                offsets[ep_idx] = cumulative
+            cumulative += ep["length"]
+    return offsets
+
+
 def get_video_info(video_path: str) -> tuple[int, int, int, float]:
     """Get video metadata using PyAV: (total_frames, width, height, fps)."""
     container = av.open(video_path)
@@ -138,7 +179,7 @@ def extract_frame(
 
     Args:
         video_path: Path to MP4 file.
-        frame_idx: 0-based frame index.
+        frame_idx: 0-based frame index into the full video.
         width: Expected frame width (unused, kept for API compat).
         height: Expected frame height (unused, kept for API compat).
         fps: Video frame rate (unused, kept for API compat).
@@ -158,6 +199,44 @@ def extract_frame(
     except Exception as e:
         logger.warning("PyAV failed on frame %d of %s: %s", frame_idx, video_path, e)
         return None
+
+
+def extract_episode_frames(
+    video_path: str,
+    start_frame: int,
+    num_frames: int,
+) -> list[Image.Image]:
+    """Extract all frames for one episode in a single sequential video pass.
+
+    Much faster than extracting frames one-by-one since it avoids repeated
+    seeking from the start of the video.
+
+    Args:
+        video_path: Path to MP4 file.
+        start_frame: First frame to extract (0-based, into the full video).
+        num_frames: Number of consecutive frames to extract.
+
+    Returns:
+        List of RGB PIL Images. May be shorter than num_frames on error.
+    """
+    frames = []
+    end_frame = start_frame + num_frames
+    try:
+        container = av.open(video_path)
+        for i, frame in enumerate(container.decode(video=0)):
+            if i < start_frame:
+                continue
+            if i >= end_frame:
+                break
+            arr = frame.to_ndarray(format="rgb24")
+            frames.append(Image.fromarray(arr))
+        container.close()
+    except Exception as e:
+        logger.warning(
+            "PyAV error extracting frames %d-%d from %s: %s",
+            start_frame, end_frame - 1, video_path, e,
+        )
+    return frames
 
 
 def find_video_files(dataset_dir: str, camera: str | None = None) -> dict[str, str]:
@@ -180,11 +259,31 @@ def find_video_files(dataset_dir: str, camera: str | None = None) -> dict[str, s
     return cameras
 
 
+def get_keyframe_interval(cam_short: str, tracking_cfg: dict) -> int:
+    """Get the keyframe interval for a camera, respecting camera type overrides.
+
+    Args:
+        cam_short: Short camera name (e.g. "cam_0").
+        tracking_cfg: The 'tracking' section from pipeline config.
+
+    Returns:
+        Keyframe interval in frames.
+    """
+    camera_types = tracking_cfg.get("camera_types") or {}
+    cam_type = camera_types.get(cam_short, "static")
+    if cam_type == "wrist":
+        return tracking_cfg.get("wrist_keyframe_interval", 15)
+    return tracking_cfg.get("keyframe_interval", 30)
+
+
 def preprocess_dataset(
     dataset_dir: str,
     output_dir: str,
     config_path: str,
     camera: str | None = None,
+    observation_mode: str | None = None,
+    model_id: str | None = None,
+    segmentation_mode: str | None = None,
 ) -> None:
     """Run the full grounding pipeline on every frame in the dataset.
 
@@ -196,6 +295,9 @@ def preprocess_dataset(
         output_dir: Where to save grounded observations.
         config_path: Path to pipeline.yaml.
         camera: Camera to process (None = all cameras).
+        observation_mode: "depth_only" or "hybrid". Overrides config value.
+        model_id: Qwen model ID override (e.g. "Qwen/Qwen3-VL-2B-Instruct").
+        segmentation_mode: "per_frame" or "tracking". Overrides config value.
     """
     from perception.grounding_pipeline import GroundingPipeline, colorize_depth
 
@@ -204,10 +306,21 @@ def preprocess_dataset(
     qwen_cfg = config.get("qwen_grounder", {})
     sam_cfg = config.get("sam_segmenter", {})
     depth_cfg = config.get("depth_estimator", {})
+    tracking_cfg = config.get("tracking", {})
 
-    # Use config camera if not overridden by CLI
+    # Use config values if not overridden by CLI
     if camera is None:
         camera = pipeline_cfg.get("camera")
+    if observation_mode is None:
+        observation_mode = pipeline_cfg.get("observation_mode", "depth_only")
+    if model_id is None:
+        model_id = qwen_cfg.get("model_id", "Qwen/Qwen3-VL-8B-Instruct")
+    if segmentation_mode is None:
+        segmentation_mode = pipeline_cfg.get("segmentation_mode", "per_frame")
+
+    logger.info("Observation mode: %s", observation_mode)
+    logger.info("Segmentation mode: %s", segmentation_mode)
+    logger.info("Qwen model: %s", model_id)
 
     os.makedirs(output_dir, exist_ok=True)
 
@@ -223,6 +336,10 @@ def preprocess_dataset(
     task_descriptions = get_task_descriptions(dataset_dir)
     episode_tasks = get_episode_task_index(dataset_dir)
     logger.info("Tasks: %s", task_descriptions)
+
+    # Compute video start offsets for each episode (fixes frame extraction bug)
+    video_offsets = get_episode_video_offsets(dataset_dir, fps)
+    logger.info("Episode video offsets: %s", video_offsets)
 
     # Find video files
     video_files = find_video_files(dataset_dir, camera=camera)
@@ -245,7 +362,7 @@ def preprocess_dataset(
     os.makedirs(depth_dir, exist_ok=True)
     os.makedirs(meta_dir, exist_ok=True)
 
-    # Check which frames are already processed (for resume)
+    # Output path helpers
     def frame_output_path(cam_short: str, frame_idx: int) -> str:
         return os.path.join(grounded_dir, f"{cam_short}_frame{frame_idx:06d}.png")
 
@@ -255,7 +372,106 @@ def preprocess_dataset(
     def meta_output_path(cam_short: str, frame_idx: int) -> str:
         return os.path.join(meta_dir, f"{cam_short}_frame{frame_idx:06d}.json")
 
-    # Build work list: [(camera, cam_short, frame_idx, task_instruction)]
+    # Initialize pipeline
+    pipeline = GroundingPipeline(
+        qwen_model_id=model_id,
+        sam_model_id=sam_cfg.get("model_id", "facebook/sam3"),
+        depth_model_id=depth_cfg.get("model_id", "apple/DepthPro-hf"),
+        depth_colormap=pipeline_cfg.get("depth_colormap", "turbo"),
+        depth_vmin=pipeline_cfg.get("depth_min"),
+        depth_vmax=pipeline_cfg.get("depth_max"),
+        keep_all_loaded=False,
+        observation_mode=observation_mode,
+        segmentation_mode=segmentation_mode,
+        tracker_score_threshold=tracking_cfg.get("score_threshold", 0.3),
+    )
+
+    skip_count = 0
+    already_done = 0
+    error_log_path = os.path.join(output_dir, "errors.log")
+
+    if segmentation_mode == "tracking":
+        already_done, skip_count = _preprocess_tracking(
+            pipeline=pipeline,
+            episodes=episodes,
+            video_files=video_files,
+            video_offsets=video_offsets,
+            episode_tasks=episode_tasks,
+            task_descriptions=task_descriptions,
+            tracking_cfg=tracking_cfg,
+            vid_width=vid_width,
+            vid_height=vid_height,
+            frame_output_path=frame_output_path,
+            depth_output_path=depth_output_path,
+            meta_output_path=meta_output_path,
+            error_log_path=error_log_path,
+        )
+    else:
+        already_done, skip_count = _preprocess_per_frame(
+            pipeline=pipeline,
+            episodes=episodes,
+            video_files=video_files,
+            video_offsets=video_offsets,
+            episode_tasks=episode_tasks,
+            task_descriptions=task_descriptions,
+            vid_width=vid_width,
+            vid_height=vid_height,
+            vid_fps=vid_fps,
+            frame_output_path=frame_output_path,
+            depth_output_path=depth_output_path,
+            meta_output_path=meta_output_path,
+            error_log_path=error_log_path,
+        )
+
+    pipeline.unload_all()
+
+    total_work = total_frames * len(video_files)
+
+    # Save preprocessing summary
+    summary = {
+        "dataset_dir": dataset_dir,
+        "output_dir": output_dir,
+        "observation_mode": observation_mode,
+        "segmentation_mode": segmentation_mode,
+        "qwen_model_id": model_id,
+        "total_frames": total_work,
+        "processed": total_work - skip_count - already_done,
+        "skipped": skip_count,
+        "already_done_at_start": already_done,
+        "cameras": list(video_files.keys()),
+        "episodes": len(episodes),
+    }
+    summary_path = os.path.join(output_dir, "preprocessing_summary.json")
+    with open(summary_path, "w") as f:
+        json.dump(summary, f, indent=2)
+
+    logger.info(
+        "Preprocessing complete: %d skipped, %d already done",
+        skip_count, already_done,
+    )
+    logger.info("Summary: %s", summary_path)
+
+
+def _preprocess_per_frame(
+    pipeline,
+    episodes,
+    video_files,
+    video_offsets,
+    episode_tasks,
+    task_descriptions,
+    vid_width,
+    vid_height,
+    vid_fps,
+    frame_output_path,
+    depth_output_path,
+    meta_output_path,
+    error_log_path,
+) -> tuple[int, int]:
+    """Per-frame preprocessing mode (original behavior with frame offset bug fix).
+
+    Returns:
+        (already_done, skip_count)
+    """
     work_items = []
     already_done = 0
 
@@ -264,12 +480,11 @@ def preprocess_dataset(
         ep_len = ep["length"]
         task_idx = episode_tasks.get(ep_idx, 0)
         task_desc = task_descriptions.get(task_idx, "Perform the robotic manipulation task")
+        video_start = video_offsets.get(ep_idx, 0)
 
         for cam_name, video_path in video_files.items():
             cam_short = cam_name.replace("observation.images.", "")
             for frame_offset in range(ep_len):
-                # Global frame index for this episode
-                # Sum lengths of all prior episodes
                 global_frame = sum(
                     e["length"] for e in episodes if e["episode_index"] < ep_idx
                 ) + frame_offset
@@ -278,52 +493,36 @@ def preprocess_dataset(
                     already_done += 1
                     continue
 
+                # Fix: use video_start + frame_offset for correct video position
+                video_frame = video_start + frame_offset
+
                 work_items.append({
                     "cam_name": cam_name,
                     "cam_short": cam_short,
                     "video_path": video_path,
                     "frame_idx": global_frame,
-                    "frame_offset": frame_offset,
+                    "video_frame": video_frame,
                     "episode_index": ep_idx,
                     "task_instruction": task_desc,
                 })
 
-    total_work = len(work_items) + already_done
     logger.info(
-        "Work items: %d to process, %d already done, %d total",
-        len(work_items), already_done, total_work,
+        "Per-frame mode: %d to process, %d already done",
+        len(work_items), already_done,
     )
 
     if not work_items:
         logger.info("All frames already processed. Nothing to do.")
-        return
+        return already_done, 0
 
-    # Initialize pipeline
-    pipeline = GroundingPipeline(
-        qwen_model_id=qwen_cfg.get("model_id", "Qwen/Qwen3-VL-8B-Instruct"),
-        sam_model_id=sam_cfg.get("model_id", "facebook/sam3"),
-        depth_model_id=depth_cfg.get("model_id", "apple/DepthPro-hf"),
-        depth_colormap=pipeline_cfg.get("depth_colormap", "turbo"),
-        depth_vmin=pipeline_cfg.get("depth_min"),
-        depth_vmax=pipeline_cfg.get("depth_max"),
-        keep_all_loaded=False,  # Sequential loading to fit on single GPU
-    )
-
-    # Process frames with progress bar
     skip_count = 0
-    error_log_path = os.path.join(output_dir, "errors.log")
 
     pbar = tqdm(
         work_items,
-        desc="Grounding",
+        desc="Grounding (per_frame)",
         unit="frame",
         dynamic_ncols=True,
     )
-
-    # Group by task instruction to avoid re-grounding with different prompts
-    # within the same model load cycle. Process in batches by model stage.
-    # However, since keep_all_loaded=False, the pipeline handles
-    # sequential loading internally. Process one frame at a time.
 
     for item in pbar:
         cam_short = item["cam_short"]
@@ -338,20 +537,19 @@ def preprocess_dataset(
         )
 
         try:
-            # Extract frame from video
+            # Extract frame using corrected video position
             img = extract_frame(
                 item["video_path"],
-                item["frame_offset"],
+                item["video_frame"],
                 vid_width, vid_height, vid_fps,
             )
 
             if img is None:
                 logger.warning(
-                    "Failed to extract frame %d from %s, using blank fallback",
-                    frame_idx, cam_short,
+                    "Failed to extract frame %d (video_frame=%d) from %s",
+                    frame_idx, item["video_frame"], cam_short,
                 )
                 skip_count += 1
-                # Save blank fallback
                 blank_depth = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
                 Image.fromarray(blank_depth).save(
                     frame_output_path(cam_short, frame_idx),
@@ -367,21 +565,15 @@ def preprocess_dataset(
                 )
                 continue
 
-            # Run grounding pipeline
             result = pipeline.process(img, item["task_instruction"])
 
-            # Save grounded observation (colorized masked depth)
             Image.fromarray(result.grounded_depth).save(
                 frame_output_path(cam_short, frame_idx),
             )
-
-            # Save raw masked depth
             np.save(
                 depth_output_path(cam_short, frame_idx),
                 result.masked_depth_raw,
             )
-
-            # Save per-frame metadata
             _save_frame_meta(
                 meta_output_path(cam_short, frame_idx),
                 frame_idx, ep_idx, cam_short,
@@ -397,7 +589,7 @@ def preprocess_dataset(
             )
 
         except torch.cuda.OutOfMemoryError:
-            logger.error("OOM on frame %d/%s, clearing cache and skipping", frame_idx, cam_short)
+            logger.error("OOM on frame %d/%s, clearing cache", frame_idx, cam_short)
             torch.cuda.empty_cache()
             gc.collect()
             skip_count += 1
@@ -406,7 +598,6 @@ def preprocess_dataset(
                 frame_idx, ep_idx, cam_short,
                 success=False, error="CUDA OOM",
             )
-            # Save blank fallback
             blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
             Image.fromarray(blank).save(frame_output_path(cam_short, frame_idx))
             np.save(
@@ -419,7 +610,6 @@ def preprocess_dataset(
             skip_count += 1
             with open(error_log_path, "a") as ef:
                 ef.write(f"frame={frame_idx} cam={cam_short} error={e}\n")
-            # Save blank fallback
             blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
             Image.fromarray(blank).save(frame_output_path(cam_short, frame_idx))
             np.save(
@@ -432,28 +622,217 @@ def preprocess_dataset(
                 success=False, error=str(e),
             )
 
-    pipeline.unload_all()
+    return already_done, skip_count
 
-    # Save preprocessing summary
-    summary = {
-        "dataset_dir": dataset_dir,
-        "output_dir": output_dir,
-        "total_frames": total_work,
-        "processed": total_work - skip_count,
-        "skipped": skip_count,
-        "already_done_at_start": already_done,
-        "cameras": list(video_files.keys()),
-        "episodes": len(episodes),
-    }
-    summary_path = os.path.join(output_dir, "preprocessing_summary.json")
-    with open(summary_path, "w") as f:
-        json.dump(summary, f, indent=2)
 
-    logger.info(
-        "Preprocessing complete: %d/%d frames processed, %d skipped",
-        total_work - skip_count, total_work, skip_count,
-    )
-    logger.info("Summary: %s", summary_path)
+def _preprocess_tracking(
+    pipeline,
+    episodes,
+    video_files,
+    video_offsets,
+    episode_tasks,
+    task_descriptions,
+    tracking_cfg,
+    vid_width,
+    vid_height,
+    frame_output_path,
+    depth_output_path,
+    meta_output_path,
+    error_log_path,
+) -> tuple[int, int]:
+    """Tracking-mode preprocessing: process episodes as video sequences.
+
+    Returns:
+        (already_done, skip_count)
+    """
+    already_done = 0
+    skip_count = 0
+
+    total_episodes = len(episodes) * len(video_files)
+    ep_counter = 0
+
+    for ep in episodes:
+        ep_idx = ep["episode_index"]
+        ep_len = ep["length"]
+        task_idx = episode_tasks.get(ep_idx, 0)
+        task_desc = task_descriptions.get(task_idx, "Perform the robotic manipulation task")
+        video_start = video_offsets.get(ep_idx, 0)
+
+        # Global frame offset for this episode
+        global_frame_start = sum(
+            e["length"] for e in episodes if e["episode_index"] < ep_idx
+        )
+
+        for cam_name, video_path in video_files.items():
+            cam_short = cam_name.replace("observation.images.", "")
+            ep_counter += 1
+
+            # Check resume: skip if all frames for this episode+camera exist
+            all_done = all(
+                os.path.exists(frame_output_path(cam_short, global_frame_start + fo))
+                for fo in range(ep_len)
+            )
+            if all_done:
+                already_done += ep_len
+                logger.info(
+                    "[%d/%d] Episode %d/%s: already done, skipping",
+                    ep_counter, total_episodes, ep_idx, cam_short,
+                )
+                continue
+
+            logger.info(
+                "[%d/%d] Episode %d/%s: extracting %d frames (video offset %d)...",
+                ep_counter, total_episodes, ep_idx, cam_short, ep_len, video_start,
+            )
+
+            # Extract all frames for this episode in a single video pass
+            frames = extract_episode_frames(video_path, video_start, ep_len)
+
+            if len(frames) < ep_len:
+                logger.warning(
+                    "Episode %d/%s: got %d/%d frames",
+                    ep_idx, cam_short, len(frames), ep_len,
+                )
+
+            if not frames:
+                logger.error(
+                    "Episode %d/%s: no frames extracted, skipping",
+                    ep_idx, cam_short,
+                )
+                skip_count += ep_len
+                for fo in range(ep_len):
+                    gf = global_frame_start + fo
+                    blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
+                    Image.fromarray(blank).save(frame_output_path(cam_short, gf))
+                    np.save(
+                        depth_output_path(cam_short, gf),
+                        np.zeros((vid_height, vid_width), dtype=np.float32),
+                    )
+                    _save_frame_meta(
+                        meta_output_path(cam_short, gf),
+                        gf, ep_idx, cam_short,
+                        success=False, error="Episode frame extraction failed",
+                    )
+                continue
+
+            # Get keyframe interval for this camera type
+            kf_interval = get_keyframe_interval(cam_short, tracking_cfg)
+            reset_on_change = tracking_cfg.get("reset_on_object_change", True)
+
+            try:
+                logger.info(
+                    "Episode %d/%s: running pipeline.process_episode "
+                    "(%d frames, kf_interval=%d)...",
+                    ep_idx, cam_short, len(frames), kf_interval,
+                )
+                t0 = time.time()
+                results = pipeline.process_episode(
+                    frames,
+                    task_desc,
+                    keyframe_interval=kf_interval,
+                    reset_on_object_change=reset_on_change,
+                )
+                elapsed = time.time() - t0
+                logger.info(
+                    "Episode %d/%s: processed %d frames in %.1fs (%.2fs/frame)",
+                    ep_idx, cam_short, len(results), elapsed,
+                    elapsed / max(len(results), 1),
+                )
+
+                # Save results
+                for fo, result in enumerate(results):
+                    gf = global_frame_start + fo
+                    Image.fromarray(result.grounded_depth).save(
+                        frame_output_path(cam_short, gf),
+                    )
+                    np.save(
+                        depth_output_path(cam_short, gf),
+                        result.masked_depth_raw,
+                    )
+                    _save_frame_meta(
+                        meta_output_path(cam_short, gf),
+                        gf, ep_idx, cam_short,
+                        success=result.success,
+                        n_objects=len(result.objects),
+                        n_masks=len(result.segmentation.masks),
+                        depth_range=[
+                            float(result.raw_depth.min()),
+                            float(result.raw_depth.max()),
+                        ],
+                        timings=result.timings,
+                        objects=[
+                            {"role": o.role, "name": o.object_name, "bbox": o.bbox}
+                            for o in result.objects
+                        ],
+                        segmentation_mode="tracking",
+                    )
+
+                # Handle case where results < ep_len (partial extraction)
+                for fo in range(len(results), ep_len):
+                    gf = global_frame_start + fo
+                    skip_count += 1
+                    blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
+                    Image.fromarray(blank).save(frame_output_path(cam_short, gf))
+                    np.save(
+                        depth_output_path(cam_short, gf),
+                        np.zeros((vid_height, vid_width), dtype=np.float32),
+                    )
+                    _save_frame_meta(
+                        meta_output_path(cam_short, gf),
+                        gf, ep_idx, cam_short,
+                        success=False, error="Partial episode extraction",
+                    )
+
+            except torch.cuda.OutOfMemoryError:
+                logger.error(
+                    "OOM on episode %d/%s, clearing cache",
+                    ep_idx, cam_short,
+                )
+                torch.cuda.empty_cache()
+                gc.collect()
+                skip_count += ep_len
+                for fo in range(ep_len):
+                    gf = global_frame_start + fo
+                    if not os.path.exists(frame_output_path(cam_short, gf)):
+                        blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
+                        Image.fromarray(blank).save(frame_output_path(cam_short, gf))
+                        np.save(
+                            depth_output_path(cam_short, gf),
+                            np.zeros((vid_height, vid_width), dtype=np.float32),
+                        )
+                        _save_frame_meta(
+                            meta_output_path(cam_short, gf),
+                            gf, ep_idx, cam_short,
+                            success=False, error="CUDA OOM",
+                        )
+
+            except Exception as e:
+                logger.error(
+                    "Error on episode %d/%s: %s", ep_idx, cam_short, e,
+                )
+                skip_count += ep_len
+                with open(error_log_path, "a") as ef:
+                    ef.write(f"episode={ep_idx} cam={cam_short} error={e}\n")
+                for fo in range(ep_len):
+                    gf = global_frame_start + fo
+                    if not os.path.exists(frame_output_path(cam_short, gf)):
+                        blank = np.zeros((vid_height, vid_width, 3), dtype=np.uint8)
+                        Image.fromarray(blank).save(frame_output_path(cam_short, gf))
+                        np.save(
+                            depth_output_path(cam_short, gf),
+                            np.zeros((vid_height, vid_width), dtype=np.float32),
+                        )
+                        _save_frame_meta(
+                            meta_output_path(cam_short, gf),
+                            gf, ep_idx, cam_short,
+                            success=False, error=str(e),
+                        )
+
+            # Free episode frames from memory
+            del frames
+            gc.collect()
+
+    return already_done, skip_count
 
 
 def _save_frame_meta(
@@ -499,6 +878,20 @@ def main():
         "--camera", type=str, default=None,
         help="Camera to process (e.g. observation.images.cam_0). None=all",
     )
+    parser.add_argument(
+        "--observation_mode", type=str, default=None,
+        choices=["depth_only", "hybrid"],
+        help="Observation mode: depth_only (default) or hybrid. Overrides config.",
+    )
+    parser.add_argument(
+        "--model_id", type=str, default=None,
+        help="Qwen model ID override (e.g. Qwen/Qwen3-VL-2B-Instruct). Overrides config.",
+    )
+    parser.add_argument(
+        "--segmentation_mode", type=str, default=None,
+        choices=["per_frame", "tracking"],
+        help="Segmentation mode: per_frame (default) or tracking. Overrides config.",
+    )
     args = parser.parse_args()
 
     preprocess_dataset(
@@ -506,6 +899,9 @@ def main():
         output_dir=args.output_dir,
         config_path=args.config,
         camera=args.camera,
+        observation_mode=args.observation_mode,
+        model_id=args.model_id,
+        segmentation_mode=args.segmentation_mode,
     )
 
 

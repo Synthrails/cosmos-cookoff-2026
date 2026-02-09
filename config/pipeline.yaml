@@ -2,6 +2,7 @@
 # Model IDs and inference parameters for each perception component
 
 qwen_grounder:
+  # "Qwen/Qwen3-VL-2B-Instruct" (faster, ~3s) or "Qwen/Qwen3-VL-8B-Instruct" (default, ~5s)
   model_id: "Qwen/Qwen3-VL-8B-Instruct"
   dtype: "bfloat16"
   max_new_tokens: 1024
@@ -19,6 +20,8 @@ depth_estimator:
   dtype: "float32"
 
 pipeline:
+  # Observation mode: "depth_only" (colorized masked depth) or "hybrid" (side-by-side depth + RGB)
+  observation_mode: "depth_only"
   # Which camera to use for grounded observations
   # null = use all cameras, or specify e.g. "observation.images.cam_0"
   camera: null
@@ -30,3 +33,15 @@ pipeline:
   # Output image size for grounded observations
   output_height: 480
   output_width: 640
+  # Segmentation mode: "per_frame" or "tracking"
+  segmentation_mode: "per_frame"
+
+# SAM3 Video tracking config (when segmentation_mode: "tracking")
+tracking:
+  keyframe_interval: 30          # Re-run Qwen every N frames (0 = first frame only)
+  score_threshold: 0.3           # Tracking confidence threshold
+  camera_types:                  # Per-camera type: "static" or "wrist"
+    # cam_0: "static"
+    # cam_4: "wrist"
+  wrist_keyframe_interval: 15    # Override for wrist cameras
+  reset_on_object_change: true   # Reset session when re-detected objects differ

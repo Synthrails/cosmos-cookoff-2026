@@ -424,6 +424,7 @@ def save_full_pipeline_visualization(
     output_path: str,
     title: str = "",
     depth_colormap: str = "turbo",
+    observation_mode: str = "depth_only",
 ) -> str:
     """Save a 6-panel grid showing all pipeline stages.
 
@@ -433,7 +434,7 @@ def save_full_pipeline_visualization(
         3. Segmentation masks (SAM3)
         4. Raw depth (Depth Pro)
         5. Masked depth
-        6. Final grounded observation (colorized masked depth)
+        6. Final grounded observation
 
     Args:
         image: Original RGB PIL Image.
@@ -441,6 +442,7 @@ def save_full_pipeline_visualization(
         output_path: Path to save.
         title: Optional title.
         depth_colormap: Colormap for depth panels.
+        observation_mode: "depth_only" or "hybrid", shown in panel 6 title.
 
     Returns:
         Path to saved image.
@@ -515,8 +517,9 @@ def save_full_pipeline_visualization(
 
     # Panel 6: Final grounded observation
     axes[1][2].imshow(grounded_obs.grounded_depth)
+    mode_label = "Hybrid (Depth+RGB)" if observation_mode == "hybrid" else "Depth Only"
     axes[1][2].set_title(
-        "6. Grounded Observation", fontsize=12, fontweight="bold",
+        f"6. Grounded Observation ({mode_label})", fontsize=12, fontweight="bold",
     )
     axes[1][2].axis("off")
 
@@ -532,10 +535,10 @@ def save_full_pipeline_visualization(
         )
 
     if title:
-        fig.suptitle(title, fontsize=14, y=0.98)
+        fig.suptitle(title, fontsize=14, y=1.02)
 
-    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
-    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches="tight", pad_inches=0.3)
     plt.close()
 
     return output_path
