@@ -390,6 +390,19 @@ def preprocess_dataset(
     already_done = 0
     error_log_path = os.path.join(output_dir, "errors.log")
 
+    # Quiet down noisy loggers so tqdm progress bar stays visible.
+    # Errors and warnings still show; setup info was already printed above.
+    _noisy_loggers = [
+        "perception.qwen_grounder", "perception.sam_segmenter",
+        "perception.sam_tracker", "perception.grounding_pipeline",
+        "perception.depth_estimator", "httpx", "transformers",
+    ]
+    _saved_levels = {}
+    for name in _noisy_loggers:
+        lg = logging.getLogger(name)
+        _saved_levels[name] = lg.level
+        lg.setLevel(logging.WARNING)
+
     if segmentation_mode == "tracking":
         already_done, skip_count = _preprocess_tracking(
             pipeline=pipeline,
@@ -422,6 +435,10 @@ def preprocess_dataset(
             meta_output_path=meta_output_path,
             error_log_path=error_log_path,
         )
+
+    # Restore log levels
+    for name, level in _saved_levels.items():
+        logging.getLogger(name).setLevel(level)
 
     pipeline.unload_all()
 
@@ -506,9 +523,10 @@ def _preprocess_per_frame(
                     "task_instruction": task_desc,
                 })
 
+    total_all = len(work_items) + already_done
     logger.info(
-        "Per-frame mode: %d to process, %d already done",
-        len(work_items), already_done,
+        "Per-frame mode: %d to process, %d already done (%d total)",
+        len(work_items), already_done, total_all,
     )
 
     if not work_items:
@@ -517,11 +535,17 @@ def _preprocess_per_frame(
 
     skip_count = 0
 
+    # Truncate long task descriptions for the progress bar
+    def _short_task(desc: str, max_len: int = 40) -> str:
+        return desc if len(desc) <= max_len else desc[:max_len - 3] + "..."
+
     pbar = tqdm(
         work_items,
         desc="Grounding (per_frame)",
         unit="frame",
         dynamic_ncols=True,
+        initial=already_done,
+        total=total_all,
     )
 
     for item in pbar:
@@ -529,11 +553,10 @@ def _preprocess_per_frame(
         frame_idx = item["frame_idx"]
         ep_idx = item["episode_index"]
 
-        pbar.set_postfix(
-            ep=ep_idx,
-            frame=frame_idx,
-            cam=cam_short,
-            skipped=skip_count,
+        pbar.set_postfix_str(
+            f"ep={ep_idx} frame={frame_idx} cam={cam_short} "
+            f"task=\"{_short_task(item['task_instruction'])}\" "
+            f"skip={skip_count}",
         )
 
         try:
@@ -648,6 +671,36 @@ def _preprocess_tracking(
     already_done = 0
     skip_count = 0
 
+    # Count total frames across all episodes and cameras for progress bar
+    total_frames_all = sum(ep["length"] for ep in episodes) * len(video_files)
+
+    # Truncate long task descriptions for the progress bar
+    def _short_task(desc: str, max_len: int = 40) -> str:
+        return desc if len(desc) <= max_len else desc[:max_len - 3] + "..."
+
+    # First pass: count already-done frames for accurate resume progress
+    for ep in episodes:
+        ep_idx = ep["episode_index"]
+        ep_len = ep["length"]
+        global_frame_start = sum(
+            e["length"] for e in episodes if e["episode_index"] < ep_idx
+        )
+        for cam_name in video_files:
+            cam_short = cam_name.replace("observation.images.", "")
+            if all(
+                os.path.exists(frame_output_path(cam_short, global_frame_start + fo))
+                for fo in range(ep_len)
+            ):
+                already_done += ep_len
+
+    pbar = tqdm(
+        total=total_frames_all,
+        desc="Grounding (tracking)",
+        unit="frame",
+        dynamic_ncols=True,
+        initial=already_done,
+    )
+
     total_episodes = len(episodes) * len(video_files)
     ep_counter = 0
 
@@ -673,16 +726,12 @@ def _preprocess_tracking(
                 for fo in range(ep_len)
             )
             if all_done:
-                already_done += ep_len
-                logger.info(
-                    "[%d/%d] Episode %d/%s: already done, skipping",
-                    ep_counter, total_episodes, ep_idx, cam_short,
-                )
+                # already counted in initial pass
                 continue
 
-            logger.info(
-                "[%d/%d] Episode %d/%s: extracting %d frames (video offset %d)...",
-                ep_counter, total_episodes, ep_idx, cam_short, ep_len, video_start,
+            pbar.set_postfix_str(
+                f"ep={ep_idx} cam={cam_short} extracting {ep_len}f "
+                f"task=\"{_short_task(task_desc)}\"",
             )
 
             # Extract all frames for this episode in a single video pass
@@ -720,10 +769,9 @@ def _preprocess_tracking(
             reset_on_change = tracking_cfg.get("reset_on_object_change", True)
 
             try:
-                logger.info(
-                    "Episode %d/%s: running pipeline.process_episode "
-                    "(%d frames, kf_interval=%d)...",
-                    ep_idx, cam_short, len(frames), kf_interval,
+                pbar.set_postfix_str(
+                    f"ep={ep_idx} cam={cam_short} processing {len(frames)}f "
+                    f"kf={kf_interval} task=\"{_short_task(task_desc)}\"",
                 )
                 t0 = time.time()
                 results = pipeline.process_episode(
@@ -733,13 +781,8 @@ def _preprocess_tracking(
                     reset_on_object_change=reset_on_change,
                 )
                 elapsed = time.time() - t0
-                logger.info(
-                    "Episode %d/%s: processed %d frames in %.1fs (%.2fs/frame)",
-                    ep_idx, cam_short, len(results), elapsed,
-                    elapsed / max(len(results), 1),
-                )
 
-                # Save results
+                # Save results and update progress per frame
                 for fo, result in enumerate(results):
                     gf = global_frame_start + fo
                     Image.fromarray(result.grounded_depth).save(
@@ -766,6 +809,12 @@ def _preprocess_tracking(
                         ],
                         segmentation_mode="tracking",
                     )
+                    pbar.update(1)
+                    pbar.set_postfix_str(
+                        f"ep={ep_idx} f={gf} cam={cam_short} "
+                        f"task=\"{_short_task(task_desc)}\" "
+                        f"skip={skip_count}",
+                    )
 
                 # Handle case where results < ep_len (partial extraction)
                 for fo in range(len(results), ep_len):
@@ -782,6 +831,7 @@ def _preprocess_tracking(
                         gf, ep_idx, cam_short,
                         success=False, error="Partial episode extraction",
                     )
+                    pbar.update(1)
 
             except torch.cuda.OutOfMemoryError:
                 logger.error(
@@ -805,6 +855,7 @@ def _preprocess_tracking(
                             gf, ep_idx, cam_short,
                             success=False, error="CUDA OOM",
                         )
+                pbar.update(ep_len)
 
             except Exception as e:
                 logger.error(
@@ -827,11 +878,13 @@ def _preprocess_tracking(
                             gf, ep_idx, cam_short,
                             success=False, error=str(e),
                         )
+                pbar.update(ep_len)
 
             # Free episode frames from memory
             del frames
             gc.collect()
 
+    pbar.close()
     return already_done, skip_count
 
 
