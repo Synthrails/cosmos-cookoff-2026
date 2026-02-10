@@ -1,6 +1,35 @@
 # Grounding pipeline configuration
 # Model IDs and inference parameters for each perception component
 
+grounder:
+  # Shared grounding prompt template.  {task_instruction} is replaced at runtime.
+  prompt: |
+    Analyze this image for the robotic manipulation task: '{task_instruction}'.
+
+    Identify ALL task-relevant objects visible in the image. Classify each with exactly one role:
+
+    1. **Effector**: The robot arm, gripper, or end-effector. There may be two if bimanual. Always include every visible robot arm/gripper.
+    2. **Target**: The object being manipulated (picked up, moved, pushed, etc.).
+    3. **Receptacle**: The destination where the target should be placed, inserted, or moved to (e.g., a box, bin, shelf, tray). Only include if the task mentions a destination.
+
+    Rules:
+    - Each object gets exactly ONE role.
+    - Use simple object names (1-3 words).
+    - Provide a tight bounding box around each object.
+    - If you see two robot arms, list each as a separate Effector.
+    - Only list objects you can actually see in the image.
+    - Do NOT list obstacles or background objects unrelated to the task.
+
+    Return ONLY a JSON array. No other text. Example format:
+    ```json
+    [
+      {{"role": "Effector", "object_name": "left gripper", "bounding_box": [x_min, y_min, x_max, y_max]}},
+      {{"role": "Effector", "object_name": "right gripper", "bounding_box": [x_min, y_min, x_max, y_max]}},
+      {{"role": "Target", "object_name": "soda can", "bounding_box": [x_min, y_min, x_max, y_max]}},
+      {{"role": "Receptacle", "object_name": "box", "bounding_box": [x_min, y_min, x_max, y_max]}}
+    ]
+    ```
+
 qwen_grounder:
   # "Qwen/Qwen3-VL-2B-Instruct" (faster, ~3s) or "Qwen/Qwen3-VL-8B-Instruct" (default, ~5s)
   model_id: "Qwen/Qwen3-VL-8B-Instruct"
@@ -16,12 +45,12 @@ sam_segmenter:
   mask_threshold: 0.5
 
 depth_estimator:
-  model_id: "apple/DepthPro-hf"
-  dtype: "float32"
+  # DA3 variants: DA3-BASE (120M, ~23ms/frame), DA3-LARGE (350M), DA3-GIANT (1.15B)
+  model_id: "depth-anything/DA3-BASE"
 
 pipeline:
   # Observation mode: "depth_only" (colorized masked depth) or "hybrid" (side-by-side depth + RGB)
-  observation_mode: "depth_only"
+  observation_mode: "hybrid"
   # Which camera to use for grounded observations
   # null = use all cameras, or specify e.g. "observation.images.cam_0"
   camera: null

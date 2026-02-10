@@ -376,7 +376,7 @@ def preprocess_dataset(
     pipeline = GroundingPipeline(
         qwen_model_id=model_id,
         sam_model_id=sam_cfg.get("model_id", "facebook/sam3"),
-        depth_model_id=depth_cfg.get("model_id", "apple/DepthPro-hf"),
+        depth_model_id=depth_cfg.get("model_id", "depth-anything/DA3-BASE"),
         depth_colormap=pipeline_cfg.get("depth_colormap", "turbo"),
         depth_vmin=pipeline_cfg.get("depth_min"),
         depth_vmax=pipeline_cfg.get("depth_max"),

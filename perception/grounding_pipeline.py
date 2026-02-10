@@ -1,5 +1,5 @@
 """
-Full Grounding Pipeline: Chains Qwen3-VL → SAM3 → Depth Pro to produce
+Full Grounding Pipeline: Chains Qwen3-VL → SAM3 → DA3 to produce
 a colorized masked depth image showing only task-relevant objects.
 
 This is the core perception pipeline that converts a raw RGB image + task
@@ -96,7 +96,7 @@ def colorize_depth(
 
 
 class GroundingPipeline:
-    """Chains Qwen3-VL → SAM3 → Depth Pro to produce grounded observations.
+    """Chains Qwen3-VL → SAM3 → DA3 to produce grounded observations.
 
     Manages GPU memory by loading/unloading models sequentially.
 
@@ -112,7 +112,7 @@ class GroundingPipeline:
         self,
         qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
         sam_model_id: str = "facebook/sam3",
-        depth_model_id: str = "apple/DepthPro-hf",
+        depth_model_id: str = "depth-anything/DA3-BASE",
         device: str | None = None,
         depth_colormap: str = "turbo",
         depth_vmin: float | None = None,
@@ -127,7 +127,7 @@ class GroundingPipeline:
         Args:
             qwen_model_id: Qwen3-VL model identifier.
             sam_model_id: SAM3 model identifier.
-            depth_model_id: Depth Pro model identifier.
+            depth_model_id: Depth Anything 3 model identifier.
             device: Device for inference. None = auto-detect.
             depth_colormap: Colormap for depth visualization.
             depth_vmin: Fixed min depth (meters). None=auto.
@@ -249,7 +249,7 @@ class GroundingPipeline:
         Steps:
             1. Qwen3-VL: image + instruction → bounding boxes
             2. SAM3: image + boxes → instance masks
-            3. Depth Pro: image → metric depth
+            3. DA3: image → metric depth
             4. Apply masks to depth → masked depth
             5. Colorize → grounded observation
 
@@ -268,16 +268,17 @@ class GroundingPipeline:
         t0 = time.time()
         grounder = self._load_grounder()
         grounding = grounder.ground(image, task_instruction)
-        timings["qwen"] = time.time() - t0
+        timings["grounder"] = time.time() - t0
         logger.info(
-            "Qwen: %d objects in %.1fs", len(grounding.objects), timings["qwen"],
+            "Grounder: %d objects in %.1fs",
+            len(grounding.objects), timings["grounder"],
         )
 
         if not self.keep_all_loaded:
             self._unload_grounder()
 
         if not grounding.success or not grounding.objects:
-            logger.warning("Qwen grounding failed or empty, using full-image fallback")
+            logger.warning("Grounding failed or empty, using full-image fallback")
             # Fallback: use full depth (no masking)
             return self._fallback_depth_only(image, grounding, timings)
 
@@ -293,7 +294,7 @@ class GroundingPipeline:
         if not self.keep_all_loaded:
             self._unload_segmenter()
 
-        # --- Step 3: Depth Pro estimation ---
+        # --- Step 3: DA3 estimation ---
         t0 = time.time()
         estimator = self._load_depth_estimator()
         raw_depth = estimator.estimate(image)
@@ -482,13 +483,18 @@ class GroundingPipeline:
         keyframe_interval: int = 30,
         reset_on_object_change: bool = True,
     ) -> list[GroundedObservation]:
-        """Process an episode using SAM3 Video tracking.
+        """Process an episode using SAM3 Video tracking with mask prompts.
 
-        Phase-based processing (same sequential loading pattern as process_batch):
-            1. Qwen on keyframes only → collect object names
-            2. SAM3 Video tracking → stream masks across all frames
-            3. Depth Pro on all frames
-            4. Combine: mask depth, colorize, compose observation
+        Phase-based processing (sequential model loading):
+            1. Qwen on keyframes only → bounding boxes
+            2. SAM3 per-frame on keyframes → high-quality masks
+            3. SAM3 Video tracking → propagate masks across all frames
+            4. DA3 on all frames
+            5. Combine: mask depth, colorize, compose observation
+
+        Mask-prompted tracking is more accurate than text-prompted:
+        SAM3 per-frame uses Qwen's bounding boxes + text for precise
+        segmentation, then SAM3 Video propagates those masks temporally.
 
         Args:
             frames: List of RGB PIL Images for the episode.
@@ -529,34 +535,55 @@ class GroundingPipeline:
             logger.info(
                 "Qwen keyframe %d: %d objects", ki, len(grounding.objects),
             )
-        timings["qwen"] = time.time() - t0
+        timings["grounder"] = time.time() - t0
 
         if not self.keep_all_loaded:
             self._unload_grounder()
 
-        # Collect object names from first keyframe for initial session
+        # Check first keyframe
         first_grounding = keyframe_groundings[keyframe_indices[0]]
         if not first_grounding.success or not first_grounding.objects:
             logger.warning("First keyframe grounding failed, falling back to per-frame depth")
             return self._fallback_episode_depth_only(frames, first_grounding, timings)
 
-        initial_objects = [obj.object_name for obj in first_grounding.objects]
-
-        # Build re-detection objects map from subsequent keyframes
-        redetection_objects: dict[int, list[str]] = {}
-        for ki in keyframe_indices[1:]:
+        # --- Phase 2: SAM3 per-frame on keyframes → high-quality masks ---
+        t0 = time.time()
+        segmenter = self._load_segmenter()
+        keyframe_segmentations: dict[int, SegmentationResult] = {}
+        for ki in keyframe_indices:
             gr = keyframe_groundings[ki]
             if gr.success and gr.objects:
-                redetection_objects[ki] = [obj.object_name for obj in gr.objects]
+                seg = segmenter.segment(frames[ki], gr.objects)
+                keyframe_segmentations[ki] = seg
+                logger.info(
+                    "SAM3 keyframe %d: %d masks", ki, len(seg.masks),
+                )
+        timings["sam_keyframes"] = time.time() - t0
 
-        # --- Phase 2: SAM3 Video tracking ---
+        if not self.keep_all_loaded:
+            self._unload_segmenter()
+
+        # Verify first keyframe has masks
+        first_seg = keyframe_segmentations.get(keyframe_indices[0])
+        if not first_seg or not first_seg.masks:
+            logger.warning("First keyframe segmentation empty, falling back to per-frame depth")
+            return self._fallback_episode_depth_only(frames, first_grounding, timings)
+
+        # Build redetection masks map from subsequent keyframes
+        redetection_masks: dict[int, list] = {}
+        for ki in keyframe_indices[1:]:
+            seg = keyframe_segmentations.get(ki)
+            if seg and seg.masks:
+                redetection_masks[ki] = seg.masks
+
+        # --- Phase 3: SAM3 Video tracking (mask-prompted) ---
         t0 = time.time()
         tracker = self._load_tracker()
         segmentations = tracker.track_episode(
             frames,
-            initial_objects=initial_objects,
+            initial_masks=first_seg.masks,
             keyframe_interval=keyframe_interval,
-            redetection_objects_by_frame=redetection_objects,
+            redetection_masks_by_frame=redetection_masks,
             reset_on_object_change=reset_on_object_change,
         )
         timings["sam_tracking"] = time.time() - t0
@@ -565,7 +592,7 @@ class GroundingPipeline:
         if not self.keep_all_loaded:
             self._unload_tracker()
 
-        # --- Phase 3: Depth Pro on all frames ---
+        # --- Phase 4: DA3 on all frames ---
         t0 = time.time()
         estimator = self._load_depth_estimator()
         depths = []
@@ -579,7 +606,7 @@ class GroundingPipeline:
         if not self.keep_all_loaded:
             self._unload_depth_estimator()
 
-        # --- Phase 4: Combine ---
+        # --- Phase 5: Combine ---
         results = []
         # Find the most recent keyframe grounding for each frame
         sorted_keyframes = sorted(keyframe_groundings.keys())
