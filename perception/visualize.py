@@ -424,16 +424,17 @@ def save_full_pipeline_visualization(
     output_path: str,
     title: str = "",
     depth_colormap: str = "turbo",
+    observation_mode: str = "depth_only",
+    task_instruction: str | None = None,
+    pi0_image_size: tuple[int, int] = (224, 224),
 ) -> str:
-    """Save a 6-panel grid showing all pipeline stages.
+    """Save a visualization grid showing all pipeline stages + Pi-0 input.
 
-    Panels:
-        1. Original RGB
-        2. Bounding boxes (Qwen)
-        3. Segmentation masks (SAM3)
-        4. Raw depth (Depth Pro)
-        5. Masked depth
-        6. Final grounded observation (colorized masked depth)
+    Row 1: Pipeline stages (Original RGB, Bounding boxes, Segmentation)
+    Row 2: Depth stages (Raw depth, Masked depth, Grounded observation)
+    Row 3 (if task_instruction provided): What Pi-0 sees
+        - Panel 7: 224x224 resized grounded observation (actual model input)
+        - Panel 8-9: Instruction text + detected objects summary
 
     Args:
         image: Original RGB PIL Image.
@@ -441,13 +442,18 @@ def save_full_pipeline_visualization(
         output_path: Path to save.
         title: Optional title.
         depth_colormap: Colormap for depth panels.
+        observation_mode: "depth_only" or "hybrid", shown in panel 6 title.
+        task_instruction: Task instruction string passed to Pi-0. If provided,
+            adds a third row showing the exact Pi-0 input.
+        pi0_image_size: (H, W) that Pi-0 resizes the observation to.
 
     Returns:
         Path to saved image.
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    fig, axes = plt.subplots(2, 3, figsize=(24, 12))
+    n_rows = 3 if task_instruction else 2
+    fig, axes = plt.subplots(n_rows, 3, figsize=(24, 6 * n_rows))
 
     # Panel 1: Original RGB
     axes[0][0].imshow(np.array(image))
@@ -515,10 +521,56 @@ def save_full_pipeline_visualization(
 
     # Panel 6: Final grounded observation
     axes[1][2].imshow(grounded_obs.grounded_depth)
+    mode_label = "Hybrid (Depth+RGB)" if observation_mode == "hybrid" else "Depth Only"
     axes[1][2].set_title(
-        "6. Grounded Observation", fontsize=12, fontweight="bold",
+        f"6. Grounded Observation ({mode_label})", fontsize=12, fontweight="bold",
     )
     axes[1][2].axis("off")
+
+    # Row 3: Pi-0 Input (what the model actually sees)
+    if task_instruction:
+        # Panel 7: 224x224 resized observation
+        obs_pil = Image.fromarray(grounded_obs.grounded_depth)
+        obs_resized = obs_pil.resize(
+            (pi0_image_size[1], pi0_image_size[0]), Image.LANCZOS,
+        )
+        axes[2][0].imshow(np.array(obs_resized))
+        axes[2][0].set_title(
+            f"7. Pi-0 Observation ({pi0_image_size[0]}x{pi0_image_size[1]})",
+            fontsize=12, fontweight="bold",
+        )
+        axes[2][0].axis("off")
+
+        # Panel 8: Instruction text
+        axes[2][1].axis("off")
+        axes[2][1].set_title(
+            "8. Pi-0 Instruction (text input)", fontsize=12, fontweight="bold",
+        )
+        axes[2][1].text(
+            0.5, 0.6, f'"{task_instruction}"',
+            ha="center", va="center", fontsize=14, style="italic",
+            wrap=True, transform=axes[2][1].transAxes,
+            bbox=dict(boxstyle="round,pad=0.5", facecolor="lightyellow", alpha=0.9),
+        )
+
+        # Panel 9: Detected objects summary
+        axes[2][2].axis("off")
+        axes[2][2].set_title(
+            "9. Detected Objects", fontsize=12, fontweight="bold",
+        )
+        if grounded_obs.objects:
+            obj_lines = []
+            for o in grounded_obs.objects:
+                obj_lines.append(f"  {o.role}: {o.object_name}")
+            obj_text = "\n".join(obj_lines)
+        else:
+            obj_text = "  (none detected)"
+        axes[2][2].text(
+            0.5, 0.6, obj_text,
+            ha="center", va="center", fontsize=13, family="monospace",
+            transform=axes[2][2].transAxes,
+            bbox=dict(boxstyle="round,pad=0.5", facecolor="lightcyan", alpha=0.9),
+        )
 
     # Timing info
     if grounded_obs.timings:
@@ -532,10 +584,10 @@ def save_full_pipeline_visualization(
         )
 
     if title:
-        fig.suptitle(title, fontsize=14, y=0.98)
+        fig.suptitle(title, fontsize=14, y=1.02)
 
-    plt.tight_layout(rect=[0, 0.03, 1, 0.96])
-    plt.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.tight_layout()
+    plt.savefig(output_path, dpi=150, bbox_inches="tight", pad_inches=0.3)
     plt.close()
 
     return output_path

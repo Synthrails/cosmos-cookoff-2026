@@ -1,8 +1,10 @@
 # Training configuration for grounded VLA (Pi-0 with LoRA)
+# NOTE: For model-specific configs, see training_pi0.yaml, training_pi0fast.yaml, training_pi0_5.yaml
 
 # Model
 model:
-  checkpoint: "physical-intelligence/pi0"
+  policy_type: "pi0"  # pi0 | pi0fast | pi0_5
+  checkpoint: "lerobot/pi0_base"
   lora_rank: 16
   lora_alpha: 32
   lora_target_modules: null  # null = apply to all linear layers

@@ -7,7 +7,7 @@ Usage:
         --stage qwen \
         --num_frames 3
 
-Stages: qwen, sam, depth, full
+Stages: qwen, sam, depth, full, tracking
 """
 
 import argparse
@@ -17,6 +17,7 @@ import os
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 import av
 import numpy as np
@@ -200,7 +201,7 @@ def test_qwen_grounder(
     camera_frames = extract_sample_frames(dataset_dir, num_frames=num_frames)
 
     # Load grounder
-    logger.info("Loading Qwen3-VL grounder...")
+    logger.info("Loading Qwen3-VL grounder (%s)...", model_id)
     t0 = time.time()
     grounder = QwenGrounder(model_id=model_id)
     logger.info("Grounder loaded in %.1fs", time.time() - t0)
@@ -391,8 +392,9 @@ def test_depth_estimator(
     dataset_dir: str,
     output_dir: str,
     num_frames: int = 3,
+    depth_model_id: str = "depth-anything/DA3-BASE",
 ) -> None:
-    """Test the Depth Pro estimator on sample frames."""
+    """Test a depth estimator on sample frames."""
     from perception.depth_estimator import DepthEstimator
     from perception.visualize import save_depth_visualization
 
@@ -401,8 +403,11 @@ def test_depth_estimator(
     camera_frames = extract_sample_frames(dataset_dir, num_frames=num_frames)
     cameras = sorted(camera_frames.keys())
 
-    logger.info("=== Loading Depth Pro ===")
-    estimator = DepthEstimator()
+    logger.info("=== Loading depth estimator: %s ===", depth_model_id)
+    estimator = DepthEstimator(model_id=depth_model_id)
+
+    # Short label for visualization titles
+    depth_label = depth_model_id.split("/")[-1]
 
     for cam_name in cameras:
         cam_short = cam_name.replace("observation.images.", "")
@@ -413,7 +418,7 @@ def test_depth_estimator(
             elapsed = time.time() - t0
 
             logger.info(
-                "  Depth range: [%.3f, %.3f] m, shape=%s, time=%.1fs",
+                "  Depth range: [%.3f, %.3f], shape=%s, time=%.1fs",
                 depth.min(), depth.max(), depth.shape, elapsed,
             )
 
@@ -422,7 +427,7 @@ def test_depth_estimator(
             )
             save_depth_visualization(
                 img, depth, vis_path,
-                title=f"Frame {frame_idx} | {cam_short} | Depth Pro",
+                title=f"Frame {frame_idx} | {cam_short} | {depth_label}",
             )
             logger.info("  Saved: %s", vis_path)
 
@@ -435,8 +440,10 @@ def test_full_pipeline(
     output_dir: str,
     num_frames: int = 3,
     qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    observation_mode: str = "depth_only",
+    depth_model_id: str = "depth-anything/DA3-BASE",
 ) -> None:
-    """Test the full grounding pipeline (Qwen → SAM3 → Depth Pro)."""
+    """Test the full grounding pipeline (Qwen → SAM3 → Depth)."""
     from perception.grounding_pipeline import GroundingPipeline
     from perception.visualize import save_full_pipeline_visualization
 
@@ -444,11 +451,17 @@ def test_full_pipeline(
 
     task = get_task_description(dataset_dir)
     logger.info("Task: '%s'", task)
+    logger.info("Observation mode: %s", observation_mode)
+    logger.info("Depth model: %s", depth_model_id)
 
     camera_frames = extract_sample_frames(dataset_dir, num_frames=num_frames)
     cameras = sorted(camera_frames.keys())
 
-    pipeline = GroundingPipeline(qwen_model_id=qwen_model_id)
+    pipeline = GroundingPipeline(
+        qwen_model_id=qwen_model_id,
+        depth_model_id=depth_model_id,
+        observation_mode=observation_mode,
+    )
 
     for cam_name in cameras:
         cam_short = cam_name.replace("observation.images.", "")
@@ -467,12 +480,23 @@ def test_full_pipeline(
                 total,
             )
 
+            # Build per-frame title showing detected objects
+            if result.objects:
+                obj_names = ", ".join(
+                    f"{o.object_name} ({o.role})" for o in result.objects
+                )
+                title = f"Frame {frame_idx} | {cam_short} | Detected: {obj_names}"
+            else:
+                title = f"Frame {frame_idx} | {cam_short} | No objects detected"
+
             vis_path = os.path.join(
                 output_dir, f"full_frame{frame_idx:04d}_{cam_short}.png",
             )
             save_full_pipeline_visualization(
                 img, result, vis_path,
-                title=f"Frame {frame_idx} | {cam_short} | Task: {task}",
+                title=title,
+                observation_mode=observation_mode,
+                task_instruction=task,
             )
             logger.info("  Saved: %s", vis_path)
 
@@ -486,6 +510,206 @@ def test_full_pipeline(
     logger.info("Done. Full pipeline visualizations saved to %s", output_dir)
 
 
+def test_tracking(
+    dataset_dir: str,
+    output_dir: str,
+    episode_index: int = 0,
+    qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    observation_mode: str = "depth_only",
+    depth_model_id: str = "depth-anything/DA3-BASE",
+    keyframe_interval: int = 30,
+    max_frames: int | None = None,
+    camera: str | None = None,
+) -> None:
+    """Test SAM3 Video tracking on one episode.
+
+    Extracts frames from a single episode, runs pipeline.process_episode(),
+    and saves per-frame grounded observation PNGs + a tracking summary.
+    """
+    import pyarrow.parquet as pq
+
+    from perception.grounding_pipeline import GroundingPipeline
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    task = get_task_description(dataset_dir)
+    logger.info("Task: '%s'", task)
+    logger.info("Episode: %d, keyframe_interval: %d", episode_index, keyframe_interval)
+
+    # Get dataset metadata
+    info_path = os.path.join(dataset_dir, "meta", "info.json")
+    with open(info_path) as f:
+        metadata = json.load(f)
+    fps = metadata["fps"]
+
+    # Get episode boundaries
+    ep_dir = os.path.join(dataset_dir, "meta", "episodes")
+    episodes = []
+    for pf in sorted(Path(ep_dir).rglob("*.parquet")):
+        df = pq.read_table(str(pf)).to_pandas()
+        for _, row in df.iterrows():
+            episodes.append({
+                "episode_index": int(row["episode_index"]),
+                "length": int(row.get("length", row.get("total_frames", 0))),
+            })
+    episodes.sort(key=lambda e: e["episode_index"])
+
+    # Find the target episode
+    ep_info = None
+    for ep in episodes:
+        if ep["episode_index"] == episode_index:
+            ep_info = ep
+            break
+    if ep_info is None:
+        logger.error("Episode %d not found", episode_index)
+        return
+
+    ep_len = ep_info["length"]
+    if max_frames is not None:
+        ep_len = min(ep_len, max_frames)
+    logger.info("Episode %d: %d frames (using %d)", episode_index, ep_info["length"], ep_len)
+
+    # Compute video start offset for this episode
+    video_start = 0
+    for pf in sorted(Path(ep_dir).rglob("*.parquet")):
+        df = pq.read_table(str(pf)).to_pandas()
+        for _, row in df.iterrows():
+            if int(row["episode_index"]) == episode_index:
+                if "from_timestamp" in row.index:
+                    video_start = round(float(row["from_timestamp"]) * fps)
+                else:
+                    video_start = sum(
+                        e["length"] for e in episodes
+                        if e["episode_index"] < episode_index
+                    )
+                break
+
+    logger.info("Video start frame: %d", video_start)
+
+    # Find video files
+    video_dir = os.path.join(dataset_dir, "videos")
+    video_files = {}
+    for cam_dir in sorted(os.listdir(video_dir)):
+        if camera and camera not in cam_dir:
+            continue
+        chunk_path = os.path.join(video_dir, cam_dir, "chunk-000")
+        if os.path.exists(chunk_path):
+            for f in sorted(os.listdir(chunk_path)):
+                if f.endswith(".mp4"):
+                    video_files[cam_dir] = os.path.join(chunk_path, f)
+                    break
+
+    if not video_files:
+        logger.error("No video files found")
+        return
+
+    # Use first camera only for test
+    cam_name = list(video_files.keys())[0]
+    cam_short = cam_name.replace("observation.images.", "")
+    video_path = video_files[cam_name]
+    logger.info("Testing on camera: %s", cam_short)
+
+    # Extract episode frames
+    logger.info("Extracting %d frames from video (offset %d)...", ep_len, video_start)
+    from scripts.preprocess_dataset import extract_episode_frames
+    frames = extract_episode_frames(video_path, video_start, ep_len)
+    logger.info("Extracted %d frames", len(frames))
+
+    if not frames:
+        logger.error("No frames extracted")
+        return
+
+    # Run tracking pipeline
+    pipeline = GroundingPipeline(
+        qwen_model_id=qwen_model_id,
+        depth_model_id=depth_model_id,
+        observation_mode=observation_mode,
+        segmentation_mode="tracking",
+    )
+
+    logger.info("Running process_episode (%d frames, kf_interval=%d)...", len(frames), keyframe_interval)
+    t0 = time.time()
+    results = pipeline.process_episode(
+        frames,
+        task,
+        keyframe_interval=keyframe_interval,
+    )
+    total_time = time.time() - t0
+
+    logger.info(
+        "Tracking complete: %d frames in %.1fs (%.2fs/frame)",
+        len(results), total_time, total_time / max(len(results), 1),
+    )
+
+    # Save results
+    summary_data = {
+        "episode_index": episode_index,
+        "camera": cam_short,
+        "num_frames": len(results),
+        "keyframe_interval": keyframe_interval,
+        "qwen_model_id": qwen_model_id,
+        "depth_model_id": depth_model_id,
+        "observation_mode": observation_mode,
+        "total_time_s": round(total_time, 1),
+        "time_per_frame_s": round(total_time / max(len(results), 1), 3),
+        "task": task,
+        "per_frame": [],
+    }
+
+    for i, result in enumerate(results):
+        # Save grounded observation PNG
+        obs_path = os.path.join(
+            output_dir, f"tracking_ep{episode_index:02d}_f{i:04d}_{cam_short}.png",
+        )
+        Image.fromarray(result.grounded_depth).save(obs_path)
+
+        n_masks = len(result.segmentation.masks)
+        n_objects = len(result.objects)
+        summary_data["per_frame"].append({
+            "frame": i,
+            "n_objects": n_objects,
+            "n_masks": n_masks,
+            "objects": [
+                {"role": o.role, "name": o.object_name}
+                for o in result.objects
+            ],
+            "mask_scores": [
+                round(m.score, 3) for m in result.segmentation.masks
+            ],
+        })
+
+        if i % 10 == 0:
+            logger.info(
+                "  Frame %d/%d: %d objects, %d masks",
+                i, len(results), n_objects, n_masks,
+            )
+
+    # Save also a few frames as visualization panels
+    from perception.visualize import save_full_pipeline_visualization
+    viz_indices = [0, len(results) // 4, len(results) // 2, 3 * len(results) // 4, len(results) - 1]
+    viz_indices = sorted(set(min(idx, len(results) - 1) for idx in viz_indices))
+    for idx in viz_indices:
+        vis_path = os.path.join(
+            output_dir, f"tracking_viz_ep{episode_index:02d}_f{idx:04d}_{cam_short}.png",
+        )
+        save_full_pipeline_visualization(
+            frames[idx], results[idx], vis_path,
+            title=f"Tracking | Ep {episode_index} | Frame {idx}/{len(results)} | {cam_short}",
+            observation_mode=observation_mode,
+            task_instruction=task,
+        )
+
+    # Save summary JSON
+    summary_path = os.path.join(output_dir, "tracking_summary.json")
+    with open(summary_path, "w") as f:
+        json.dump(summary_data, f, indent=2)
+
+    pipeline.unload_all()
+
+    logger.info("Tracking test complete. Results saved to %s", output_dir)
+    logger.info("Summary: %s", summary_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Test perception pipeline stages")
     parser.add_argument("--dataset_dir", type=str, required=True)
@@ -493,9 +717,33 @@ def main():
         "--output_dir", type=str,
         default="/home/synthrails/grounded_vla_training/outputs/perception_test",
     )
-    parser.add_argument("--stage", type=str, default="qwen", choices=["qwen", "sam", "depth", "full"])
+    parser.add_argument(
+        "--stage", type=str, default="qwen",
+        choices=["qwen", "sam", "depth", "full", "tracking"],
+    )
     parser.add_argument("--num_frames", type=int, default=3)
     parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-VL-8B-Instruct")
+    parser.add_argument(
+        "--observation_mode", type=str, default="hybrid",
+        choices=["depth_only", "hybrid"],
+        help="Observation mode for full/tracking pipeline: depth_only or hybrid",
+    )
+    parser.add_argument(
+        "--episode", type=int, default=0,
+        help="Episode index for tracking test (default: 0)",
+    )
+    parser.add_argument(
+        "--keyframe_interval", type=int, default=30,
+        help="Keyframe interval for tracking test (default: 30)",
+    )
+    parser.add_argument(
+        "--max_frames", type=int, default=None,
+        help="Max frames to process for tracking test (default: all)",
+    )
+    parser.add_argument(
+        "--depth_model_id", type=str, default="depth-anything/DA3-BASE",
+        help="Depth model: 'depth-anything/DA3-BASE', 'depth-anything/DA3-LARGE', etc.",
+    )
     args = parser.parse_args()
 
     # Append timestamp subdirectory so each run is easy to find
@@ -522,6 +770,7 @@ def main():
             dataset_dir=args.dataset_dir,
             output_dir=args.output_dir,
             num_frames=args.num_frames,
+            depth_model_id=args.depth_model_id,
         )
     elif args.stage == "full":
         test_full_pipeline(
@@ -529,6 +778,19 @@ def main():
             output_dir=args.output_dir,
             num_frames=args.num_frames,
             qwen_model_id=args.model_id,
+            observation_mode=args.observation_mode,
+            depth_model_id=args.depth_model_id,
+        )
+    elif args.stage == "tracking":
+        test_tracking(
+            dataset_dir=args.dataset_dir,
+            output_dir=args.output_dir,
+            episode_index=args.episode,
+            qwen_model_id=args.model_id,
+            observation_mode=args.observation_mode,
+            depth_model_id=args.depth_model_id,
+            keyframe_interval=args.keyframe_interval,
+            max_frames=args.max_frames,
         )
 
 

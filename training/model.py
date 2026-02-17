@@ -1,12 +1,11 @@
 """
-Pi-0 Model with LoRA: Loads Pi-0 from LeRobot checkpoint, applies LoRA
-adapters, and implements flow matching loss for training.
+Policy Model with LoRA: Loads a LeRobot policy (Pi-0, Pi-0 Fast, or Pi-0.5),
+applies LoRA adapters, and implements flow matching loss for training.
 
-Pi-0 architecture:
-- PaliGemma VLM backbone (SigLIP vision + Gemma 2B language)
-- Separate Gemma action expert (~300M params)
-- Flow matching for action generation
-- ~3.3B total parameters
+Supported models:
+  - pi0:     Pi-0 (~3.3B params, PaliGemma VLM + Gemma action expert)
+  - pi0fast: Pi-0 Fast (lighter/faster variant, attention-only LoRA recommended)
+  - pi0_5:   Pi-0.5 (latest iteration with architectural improvements)
 
 Flow matching loss (rectified flow):
     t ~ Uniform(0, 1)
@@ -16,6 +15,7 @@ Flow matching loss (rectified flow):
     loss = MSE(v_theta, target_action - epsilon)
 """
 
+import importlib
 import logging
 import math
 from dataclasses import dataclass
@@ -28,6 +28,59 @@ from utils.device import get_device
 
 logger = logging.getLogger(__name__)
 
+# Registry mapping policy_type -> list of (module_path, class_name) to try.
+# Multiple paths are listed for compatibility across LeRobot versions.
+POLICY_REGISTRY: dict[str, list[tuple[str, str]]] = {
+    "pi0": [
+        ("lerobot.common.policies.pi0.modeling_pi0", "PI0Policy"),
+        ("lerobot.policies.pi0.modeling_pi0", "PI0Policy"),
+    ],
+    "pi0fast": [
+        ("lerobot.common.policies.pi0fast.modeling_pi0fast", "PI0FastPolicy"),
+        ("lerobot.common.policies.pi0_fast.modeling_pi0_fast", "PI0FastPolicy"),
+        ("lerobot.policies.pi0_fast.modeling_pi0_fast", "PI0FastPolicy"),
+    ],
+    "pi0_5": [
+        ("lerobot.common.policies.pi05.modeling_pi05", "PI05Policy"),
+        ("lerobot.policies.pi05.modeling_pi05", "PI05Policy"),
+    ],
+}
+
+
+def _load_policy_class(policy_type: str):
+    """Dynamically load a LeRobot policy class by type name.
+
+    Args:
+        policy_type: One of "pi0", "pi0fast", "pi0_5".
+
+    Returns:
+        The policy class (e.g. PI0Policy).
+
+    Raises:
+        ValueError: If policy_type is unknown.
+        ImportError: If no import path works.
+    """
+    candidates = POLICY_REGISTRY.get(policy_type)
+    if not candidates:
+        raise ValueError(
+            f"Unknown policy_type: {policy_type!r}. "
+            f"Choose from: {list(POLICY_REGISTRY.keys())}"
+        )
+
+    errors = []
+    for module_path, class_name in candidates:
+        try:
+            module = importlib.import_module(module_path)
+            return getattr(module, class_name)
+        except (ImportError, AttributeError) as e:
+            errors.append(f"  {module_path}.{class_name}: {e}")
+            continue
+
+    raise ImportError(
+        f"Could not import policy class for {policy_type!r}. Tried:\n"
+        + "\n".join(errors)
+    )
+
 
 @dataclass
 class FlowMatchingConfig:
@@ -37,16 +90,17 @@ class FlowMatchingConfig:
     action_dim: int = 16
 
 
-class Pi0WithLoRA(nn.Module):
-    """Pi-0 model wrapped with LoRA adapters for efficient fine-tuning.
+class PolicyWithLoRA(nn.Module):
+    """LeRobot policy wrapped with LoRA adapters for efficient fine-tuning.
 
-    This module wraps the LeRobot PI0Policy model, applies LoRA via PEFT,
-    and exposes a clean interface for our custom training loop.
+    Supports Pi-0, Pi-0 Fast, and Pi-0.5 via the policy_type parameter.
+    Applies LoRA via PEFT and exposes a clean interface for the training loop.
     """
 
     def __init__(
         self,
         checkpoint: str = "lerobot/pi0_base",
+        policy_type: str = "pi0",
         lora_rank: int = 16,
         lora_alpha: int = 32,
         lora_target_modules: list[str] | None = None,
@@ -54,10 +108,12 @@ class Pi0WithLoRA(nn.Module):
         device: str | None = None,
         dtype: str = "bfloat16",
     ):
-        """Load Pi-0 and apply LoRA adapters.
+        """Load a LeRobot policy and apply LoRA adapters.
 
         Args:
-            checkpoint: HuggingFace model ID for Pi-0.
+            checkpoint: HuggingFace model ID (e.g. "physical-intelligence/pi0").
+            policy_type: Which policy architecture to load.
+                One of "pi0", "pi0fast", "pi0_5".
             lora_rank: LoRA rank.
             lora_alpha: LoRA alpha scaling factor.
             lora_target_modules: Which modules to apply LoRA to.
@@ -71,14 +127,12 @@ class Pi0WithLoRA(nn.Module):
         self.device = device or get_device()
         self.dtype_str = dtype
         self.torch_dtype = getattr(torch, dtype)
+        self.policy_type = policy_type
 
-        logger.info("Loading Pi-0 from %s ...", checkpoint)
+        logger.info("Loading %s from %s ...", policy_type, checkpoint)
 
-        # Load Pi-0 via LeRobot
-        from lerobot.common.policies.pi0.configuration_pi0 import PI0Config
-        from lerobot.common.policies.pi0.modeling_pi0 import PI0Policy
-
-        self.policy = PI0Policy.from_pretrained(checkpoint)
+        PolicyClass = _load_policy_class(policy_type)
+        self.policy = PolicyClass.from_pretrained(checkpoint)
         self.policy.to(device=device, dtype=self.torch_dtype)
 
         # Apply LoRA
@@ -92,8 +146,8 @@ class Pi0WithLoRA(nn.Module):
         # Count parameters
         total, trainable = self._count_params()
         logger.info(
-            "Pi-0 loaded: %s total params, %s trainable (%.1f%%)",
-            _format_params(total), _format_params(trainable),
+            "%s loaded: %s total params, %s trainable (%.1f%%)",
+            policy_type, _format_params(total), _format_params(trainable),
             100.0 * trainable / total,
         )
 
@@ -199,6 +253,10 @@ class Pi0WithLoRA(nn.Module):
             self.policy.model.base_model.model, path
         )
         logger.info("LoRA weights loaded from %s", path)
+
+
+# Backward-compatible alias
+Pi0WithLoRA = PolicyWithLoRA
 
 
 class FlowMatchingLoss(nn.Module):

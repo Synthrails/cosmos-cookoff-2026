@@ -215,10 +215,11 @@ def train(
     )
 
     # ---- Model ----
-    from training.model import Pi0WithLoRA, estimate_memory_usage
+    from training.model import PolicyWithLoRA, estimate_memory_usage
 
-    model = Pi0WithLoRA(
+    model = PolicyWithLoRA(
         checkpoint=config["model"]["checkpoint"],
+        policy_type=config["model"].get("policy_type", "pi0"),
         lora_rank=config["model"]["lora_rank"],
         lora_alpha=config["model"]["lora_alpha"],
         lora_target_modules=config["model"]["lora_target_modules"],

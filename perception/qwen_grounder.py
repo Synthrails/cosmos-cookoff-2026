@@ -42,7 +42,9 @@ class GroundingResult:
 
 
 def build_grounding_prompt(task_instruction: str) -> str:
-    """Build the prompt that asks Qwen3-VL to identify task-relevant objects.
+    """Build the prompt that asks the VLM to identify task-relevant objects.
+
+    Delegates to the shared prompt loaded from config/pipeline.yaml.
 
     Args:
         task_instruction: Natural language task description,
@@ -51,31 +53,8 @@ def build_grounding_prompt(task_instruction: str) -> str:
     Returns:
         Formatted prompt string.
     """
-    return f"""Analyze this image for the robotic manipulation task: '{task_instruction}'.
-
-Identify ALL task-relevant objects visible in the image. Classify each with exactly one role:
-
-1. **Effector**: The robot arm, gripper, or end-effector. There may be two if bimanual. Always include every visible robot arm/gripper.
-2. **Target**: The object being manipulated (picked up, moved, pushed, etc.).
-3. **Receptacle**: The destination where the target should be placed, inserted, or moved to (e.g., a box, bin, shelf, tray). Only include if the task mentions a destination.
-
-Rules:
-- Each object gets exactly ONE role.
-- Use simple object names (1-3 words).
-- Provide a tight bounding box around each object.
-- If you see two robot arms, list each as a separate Effector.
-- Only list objects you can actually see in the image.
-- Do NOT list obstacles or background objects unrelated to the task.
-
-Return ONLY a JSON array. No other text. Example format:
-```json
-[
-  {{"role": "Effector", "object_name": "left gripper", "bounding_box": [x_min, y_min, x_max, y_max]}},
-  {{"role": "Effector", "object_name": "right gripper", "bounding_box": [x_min, y_min, x_max, y_max]}},
-  {{"role": "Target", "object_name": "soda can", "bounding_box": [x_min, y_min, x_max, y_max]}},
-  {{"role": "Receptacle", "object_name": "box", "bounding_box": [x_min, y_min, x_max, y_max]}}
-]
-```"""
+    from perception.grounding_prompt import build_grounding_prompt as _build
+    return _build(task_instruction)
 
 
 def parse_qwen_response(raw_text: str, image_width: int, image_height: int) -> list[DetectedObject]:
