@@ -469,33 +469,50 @@ TLDR (Run the following commands in terminal one after the other):
 
 4. ```gcloud init``` (Follow auth instructions)
 
+##### Upload local training codebase to google cloud
 
-#### 5b. Run setup
+```
+tar czf /tmp/grounded_vla_training.tar.gz \
+      --exclude='outputs' \
+      --exclude='Depth-Anything-3' \
+      --exclude='__pycache__' \
+      --exclude='.git' \
+      -C /home/synthrails grounded_vla_training
+```
 
-```bash
-ssh user@cloud-vm
+```
+gsutil cp /tmp/grounded_vla_training.tar.gz gs://grounded-vla-training/
+```
 
-# Set your Weights & Biases API key
-export WANDB_API_KEY=your-wandb-key
+##### Pull codebase in cloud instance
 
-# Copy the setup script to the VM (or clone this repo)
-# Then run it:
-bash setup_cloud.sh ~/gcs-key.json
+```
+gsutil cp gs://grounded-vla-training/grounded_vla_training.tar.gz /tmp/
+tar xzf /tmp/grounded_vla_training.tar.gz -C ~/
+```
+
+##### Pull the dataset in cloud instance
+```
+mkdir -p ~/data
+
+gsutil -m cp -r gs://grounded-vla-training/datasets/grounded-pick-apple-merged/ ~/data/
+```
+
+##### Login to wandb
+```
+wandb login
+```
+
+
+#### Run setup
+
+```
+bash scripts/setup_cloud.sh
 ```
 
 > **Important**: `setup_cloud.sh` has hardcoded GCS bucket names and dataset names. Edit the variables at the top of the script to match your setup before running. See [Hardcoded Paths to Update](#hardcoded-paths-to-update).
 
-#### What `setup_cloud.sh` does
-
-1. Installs system packages (python3-venv, gcloud CLI, tmux)
-2. Authenticates with GCS using your service account key
-3. Downloads lerobot source + your dataset from GCS
-4. Creates a Python virtualenv at `~/venv` with all training dependencies
-5. Configures the venv to auto-activate in new shells/tmux sessions
-6. Logs into Weights & Biases
-7. Verifies all model imports work (PI0, PI0.5, PI0Fast, peft, CUDA)
-
-#### 5c. Verify dataset downloaded correctly
+#### Verify dataset downloaded correctly
 
 ```bash
 # Check dataset structure
@@ -519,6 +536,10 @@ tmux new -s train
 # The venv auto-activates, but just in case:
 source ~/venv/bin/activate
 
+# Log into huggingface-cli (Need it to access pali-gemma which pi0 relies on)
+pip install huggingface_hub
+huggingface-cli login  
+
 # Run training
 python3 -m lerobot.scripts.lerobot_train \
     --policy.type=pi0 \
@@ -527,7 +548,7 @@ python3 -m lerobot.scripts.lerobot_train \
     --dataset.repo_id=my-grounded-dataset \
     --dataset.root=$HOME/data/my-grounded-dataset \
     --output_dir=$HOME/outputs/train_pi0 \
-    --batch_size=8 \
+    --batch_size=32 \
     --steps=10000 \
     --save_freq=2000 \
     --log_freq=100 \
@@ -545,6 +566,15 @@ python3 -m lerobot.scripts.lerobot_train \
 | Detach (leave training running) | `Ctrl+B`, then `D` |
 | Reattach later | `tmux attach -t train` |
 | List sessions | `tmux ls` |
+
+##### In case you get cuda out of memory errors, decrease the batch size
+```
+nvidia-smi # check what process is taking up memory and how much memory is being used
+
+kill -9 <pid> # kill the process taking up memory
+```
+
+Monitor the system metrics in weights and biases dashboard to optimize training
 
 #### Resume from checkpoint
 
