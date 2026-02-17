@@ -156,6 +156,54 @@ def get_episode_video_offsets(dataset_dir: str, fps: float) -> dict[int, int]:
     return offsets
 
 
+def get_episode_video_map(
+    dataset_dir: str, fps: float,
+) -> dict[tuple[int, str], tuple[int, str]]:
+    """Build a mapping from (episode_index, camera_name) -> (start_frame, video_path).
+
+    Each camera may have multiple video files (file-000.mp4, file-001.mp4, ...).
+    Each episode's metadata stores which file_index it belongs to and its
+    from_timestamp within that file.
+
+    Returns:
+        Dict mapping (episode_index, camera_name) -> (start_frame_in_file, video_path).
+    """
+    ep_dir = os.path.join(dataset_dir, "meta", "episodes")
+    video_dir = os.path.join(dataset_dir, "videos")
+    mapping = {}
+
+    for parquet_file in sorted(Path(ep_dir).rglob("*.parquet")):
+        df = pq.read_table(str(parquet_file)).to_pandas()
+        # Discover camera names from columns like "videos/observation.images.camera1/file_index"
+        cam_names = set()
+        for col in df.columns:
+            if col.startswith("videos/") and col.endswith("/file_index"):
+                cam_names.add(col.split("/")[1])
+
+        for _, row in df.iterrows():
+            ep_idx = int(row["episode_index"])
+            for cam_name in cam_names:
+                prefix = f"videos/{cam_name}"
+                file_idx_col = f"{prefix}/file_index"
+                from_ts_col = f"{prefix}/from_timestamp"
+                chunk_idx_col = f"{prefix}/chunk_index"
+
+                if file_idx_col not in row.index:
+                    continue
+
+                file_idx = int(row[file_idx_col])
+                chunk_idx = int(row[chunk_idx_col]) if chunk_idx_col in row.index else 0
+                from_ts = float(row[from_ts_col]) if from_ts_col in row.index else 0.0
+
+                video_path = os.path.join(
+                    video_dir, cam_name, f"chunk-{chunk_idx:03d}", f"file-{file_idx:03d}.mp4",
+                )
+                start_frame = round(from_ts * fps)
+                mapping[(ep_idx, cam_name)] = (start_frame, video_path)
+
+    return mapping
+
+
 def get_video_info(video_path: str) -> tuple[int, int, int, float]:
     """Get video metadata using PyAV: (total_frames, width, height, fps)."""
     container = av.open(video_path)
@@ -239,11 +287,11 @@ def extract_episode_frames(
     return frames
 
 
-def find_video_files(dataset_dir: str, camera: str | None = None) -> dict[str, str]:
+def find_video_files(dataset_dir: str, camera: str | None = None) -> dict[str, list[str]]:
     """Find video files for each camera.
 
     Returns:
-        Dict mapping camera_name -> video_path.
+        Dict mapping camera_name -> list of video_paths (sorted by filename).
     """
     video_dir = os.path.join(dataset_dir, "videos")
     cameras = {}
@@ -252,10 +300,13 @@ def find_video_files(dataset_dir: str, camera: str | None = None) -> dict[str, s
             continue
         chunk_path = os.path.join(video_dir, cam_dir, "chunk-000")
         if os.path.exists(chunk_path):
-            for f in sorted(os.listdir(chunk_path)):
-                if f.endswith(".mp4"):
-                    cameras[cam_dir] = os.path.join(chunk_path, f)
-                    break
+            mp4s = sorted(
+                os.path.join(chunk_path, f)
+                for f in os.listdir(chunk_path)
+                if f.endswith(".mp4")
+            )
+            if mp4s:
+                cameras[cam_dir] = mp4s
     return cameras
 
 
@@ -284,6 +335,7 @@ def preprocess_dataset(
     observation_mode: str | None = None,
     model_id: str | None = None,
     segmentation_mode: str | None = None,
+    keep_all_loaded: bool = False,
 ) -> None:
     """Run the full grounding pipeline on every frame in the dataset.
 
@@ -320,6 +372,7 @@ def preprocess_dataset(
 
     logger.info("Observation mode: %s", observation_mode)
     logger.info("Segmentation mode: %s", segmentation_mode)
+    logger.info("Keep all models loaded: %s", keep_all_loaded)
     logger.info("Qwen model: %s", model_id)
 
     os.makedirs(output_dir, exist_ok=True)
@@ -341,16 +394,20 @@ def preprocess_dataset(
     video_offsets = get_episode_video_offsets(dataset_dir, fps)
     logger.info("Episode video offsets: %s", video_offsets)
 
-    # Find video files
+    # Build per-episode, per-camera video file + offset mapping
+    video_map = get_episode_video_map(dataset_dir, fps)
+    logger.info("Video map: %d episode-camera entries", len(video_map))
+
+    # Find video files (all files per camera)
     video_files = find_video_files(dataset_dir, camera=camera)
     if not video_files:
         logger.error("No video files found for camera=%s", camera)
         return
 
-    logger.info("Cameras: %s", list(video_files.keys()))
+    logger.info("Cameras: %s", {k: len(v) for k, v in video_files.items()})
 
-    # Get video dimensions from first camera
-    first_video = list(video_files.values())[0]
+    # Get video dimensions from first camera's first file
+    first_video = list(video_files.values())[0][0]
     vid_frames, vid_width, vid_height, vid_fps = get_video_info(first_video)
     logger.info("Video: %d frames, %dx%d, %.1f fps", vid_frames, vid_width, vid_height, vid_fps)
 
@@ -380,7 +437,7 @@ def preprocess_dataset(
         depth_colormap=pipeline_cfg.get("depth_colormap", "turbo"),
         depth_vmin=pipeline_cfg.get("depth_min"),
         depth_vmax=pipeline_cfg.get("depth_max"),
-        keep_all_loaded=False,
+        keep_all_loaded=keep_all_loaded,
         observation_mode=observation_mode,
         segmentation_mode=segmentation_mode,
         tracker_score_threshold=tracking_cfg.get("score_threshold", 0.3),
@@ -408,7 +465,7 @@ def preprocess_dataset(
             pipeline=pipeline,
             episodes=episodes,
             video_files=video_files,
-            video_offsets=video_offsets,
+            video_map=video_map,
             episode_tasks=episode_tasks,
             task_descriptions=task_descriptions,
             tracking_cfg=tracking_cfg,
@@ -424,7 +481,7 @@ def preprocess_dataset(
             pipeline=pipeline,
             episodes=episodes,
             video_files=video_files,
-            video_offsets=video_offsets,
+            video_map=video_map,
             episode_tasks=episode_tasks,
             task_descriptions=task_descriptions,
             vid_width=vid_width,
@@ -473,7 +530,7 @@ def _preprocess_per_frame(
     pipeline,
     episodes,
     video_files,
-    video_offsets,
+    video_map,
     episode_tasks,
     task_descriptions,
     vid_width,
@@ -497,10 +554,18 @@ def _preprocess_per_frame(
         ep_len = ep["length"]
         task_idx = episode_tasks.get(ep_idx, 0)
         task_desc = task_descriptions.get(task_idx, "Perform the robotic manipulation task")
-        video_start = video_offsets.get(ep_idx, 0)
 
-        for cam_name, video_path in video_files.items():
+        for cam_name in video_files:
             cam_short = cam_name.replace("observation.images.", "")
+
+            # Look up the correct video file and start frame for this episode+camera
+            map_key = (ep_idx, cam_name)
+            if map_key in video_map:
+                video_start, video_path = video_map[map_key]
+            else:
+                video_path = video_files[cam_name][0]
+                video_start = 0
+
             for frame_offset in range(ep_len):
                 global_frame = sum(
                     e["length"] for e in episodes if e["episode_index"] < ep_idx
@@ -510,7 +575,7 @@ def _preprocess_per_frame(
                     already_done += 1
                     continue
 
-                # Fix: use video_start + frame_offset for correct video position
+                # Use video_start + frame_offset for correct video position
                 video_frame = video_start + frame_offset
 
                 work_items.append({
@@ -652,7 +717,7 @@ def _preprocess_tracking(
     pipeline,
     episodes,
     video_files,
-    video_offsets,
+    video_map,
     episode_tasks,
     task_descriptions,
     tracking_cfg,
@@ -709,16 +774,28 @@ def _preprocess_tracking(
         ep_len = ep["length"]
         task_idx = episode_tasks.get(ep_idx, 0)
         task_desc = task_descriptions.get(task_idx, "Perform the robotic manipulation task")
-        video_start = video_offsets.get(ep_idx, 0)
 
         # Global frame offset for this episode
         global_frame_start = sum(
             e["length"] for e in episodes if e["episode_index"] < ep_idx
         )
 
-        for cam_name, video_path in video_files.items():
+        for cam_name in video_files:
             cam_short = cam_name.replace("observation.images.", "")
             ep_counter += 1
+
+            # Look up the correct video file and start frame for this episode+camera
+            map_key = (ep_idx, cam_name)
+            if map_key in video_map:
+                video_start, video_path = video_map[map_key]
+            else:
+                # Fallback: first video file with global offset
+                video_path = video_files[cam_name][0]
+                video_start = 0
+                logger.warning(
+                    "No video_map entry for ep=%d cam=%s, using fallback",
+                    ep_idx, cam_short,
+                )
 
             # Check resume: skip if all frames for this episode+camera exist
             all_done = all(
@@ -945,6 +1022,11 @@ def main():
         choices=["per_frame", "tracking"],
         help="Segmentation mode: per_frame (default) or tracking. Overrides config.",
     )
+    parser.add_argument(
+        "--keep_all_loaded", action="store_true", default=False,
+        help="Keep all models loaded on GPU simultaneously (needs ~40GB). "
+             "Skips load/unload cycles between pipeline stages for faster throughput.",
+    )
     args = parser.parse_args()
 
     preprocess_dataset(
@@ -955,6 +1037,7 @@ def main():
         observation_mode=args.observation_mode,
         model_id=args.model_id,
         segmentation_mode=args.segmentation_mode,
+        keep_all_loaded=args.keep_all_loaded,
     )
 
 
