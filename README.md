@@ -67,6 +67,26 @@ RGB Frame + Task Instruction
 +------------------------------+
 ```
 
+### How It Works
+
+The goal is to transform raw RGB camera frames into **grounded observations** — images where only the task-relevant objects are visible, represented as colorized depth rather than raw pixels. This makes it easier for the downstream policy (Pi-0) to learn spatial relationships without getting distracted by background clutter.
+
+The pipeline has four stages that always run in the same order:
+
+1. **Object Detection (Qwen3-VL)** — A vision-language model receives each RGB frame along with the task instruction (e.g. "pick up the apple and place it in the tray"). It identifies task-relevant objects and outputs bounding boxes with semantic roles: *effector* (gripper/arm), *target* (object to manipulate), and *receptacle* (destination). Think of this as the "what and where" step.
+
+2. **Segmentation (SAM3)** — The bounding boxes from step 1 are fed into SAM3 as box prompts. SAM3 produces precise pixel-level masks for each object — much tighter than the rectangular bounding boxes. This is the "exact shape" step.
+
+3. **Depth Estimation (Depth Anything 3)** — A monocular depth model estimates relative depth for the **entire unmasked frame**. This is important: depth runs on the full image so the relative depth values are meaningful (near vs. far is computed with full scene context). The masks from step 2 are applied **after** depth estimation to zero out the background. If we masked first, the depth model would have no spatial context and the values would be meaningless.
+
+4. **Colorization & Composition** — The masked depth map is colorized using a turbo colormap (blue = near, red = far) and saved as the final grounded observation PNG. In `hybrid` mode, the colorized depth is placed side-by-side with the original RGB.
+
+#### Two segmentation modes
+
+- **Per-frame mode** — Runs all four stages on every single frame. Accurate but slow (~7-8s per frame) because Qwen and SAM are expensive.
+
+- **Tracking mode** — Runs Qwen + SAM only on **keyframes** (every 30th frame). Between keyframes, SAM3 Video propagates the masks temporally — it tracks the objects across frames using motion and appearance cues, similar to how video object tracking works. Depth still runs on every frame. This is 3-5x faster (~0.15-0.5s per frame) with minimal quality loss.
+
 ---
 
 ## Prerequisites
