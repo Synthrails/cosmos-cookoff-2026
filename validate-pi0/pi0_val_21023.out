@@ -1,0 +1,92 @@
+Split (seed=42):
+  Train: 268 episodes
+  Val:   30 episodes
+  Val indices: [3, 12, 13, 15, 16, 44, 47, 52, 57, 71, 79, 81, 101, 110, 111, 112, 114, 119, 125, 140, 142, 174, 214, 216, 229, 258, 275, 279, 288, 290]
+
+Checkpoint: ./outputs/pi0_pick_apple_lora/checkpoints/last/pretrained_model
+Device: cuda
+Detected LoRA checkpoint
+  Base model: lerobot/pi0_base
+  Loading base policy via from_pretrained...
+The PI0 model is a direct port of the OpenPI implementation. 
+This implementation follows the original OpenPI structure for compatibility. 
+Original implementation: https://github.com/Physical-Intelligence/openpi
+Loading model from: lerobot/pi0_base
+✓ Loaded state dict from model.safetensors
+Remapped 777 state dict keys
+Warning: Could not remap state dict keys: Error(s) in loading state_dict for PI0Policy:
+	Missing key(s) in state_dict: "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight". 
+  Config image features: ['observation.images.base_0_rgb', 'observation.images.left_wrist_0_rgb', 'observation.images.right_wrist_0_rgb']
+  Image rename map: {'observation.images.cam_overhead': 'observation.images.base_0_rgb', 'observation.images.cam_right_wrist': 'observation.images.right_wrist_0_rgb'}
+  LoRA adapter applied
+Setting up tokenizer...
+  Tokenizer ready (max_length=48)
+
+Loading validation dataset (30 episodes)...
+  Dataset FPS: 30
+  Action chunk_size: 50, delta_timestamps range: [0, 1.633]s
+  8789 frames total
+
+Computing validation loss...
+  DEBUG: num_images=3
+    image[0]: torch.Size([4, 3, 224, 224]), mask=torch.Size([4]), mask_sum=4
+    image[1]: torch.Size([4, 3, 224, 224]), mask=torch.Size([4]), mask_sum=4
+    image[2]: torch.Size([4, 3, 224, 224]), mask=torch.Size([4]), mask_sum=0
+    lang_tokens: torch.Size([4, 48]), dtype=torch.int64
+    lang_masks: torch.Size([4, 48]), dtype=torch.bool
+    img_emb shape (per image): torch.Size([4, 256, 2048])
+    lang_emb shape: torch.Size([4, 48, 2048])
+    Batch 50: running avg loss = 0.139229
+    Batch 100: running avg loss = 0.132758
+    Batch 150: running avg loss = 0.148751
+    Batch 200: running avg loss = 0.145720
+    Batch 250: running avg loss = 0.145487
+    Batch 300: running avg loss = 0.147195
+    Batch 350: running avg loss = 0.145897
+    Batch 400: running avg loss = 0.147254
+    Batch 450: running avg loss = 0.146664
+    Batch 500: running avg loss = 0.149450
+    Batch 550: running avg loss = 0.149520
+    Batch 600: running avg loss = 0.149906
+    Batch 650: running avg loss = 0.151870
+    Batch 700: running avg loss = 0.150993
+    Batch 750: running avg loss = 0.151380
+    Batch 800: running avg loss = 0.151619
+    Batch 850: running avg loss = 0.153333
+    Batch 900: running avg loss = 0.153469
+    Batch 950: running avg loss = 0.153184
+    Batch 1000: running avg loss = 0.153005
+    Batch 1050: running avg loss = 0.152352
+    Batch 1100: running avg loss = 0.152016
+    Batch 1150: running avg loss = 0.151147
+    Batch 1200: running avg loss = 0.150322
+    Batch 1250: running avg loss = 0.149764
+    Batch 1300: running avg loss = 0.151485
+    Batch 1350: running avg loss = 0.150354
+    Batch 1400: running avg loss = 0.150548
+    Batch 1450: running avg loss = 0.151187
+    Batch 1500: running avg loss = 0.151056
+    Batch 1550: running avg loss = 0.150828
+    Batch 1600: running avg loss = 0.150529
+    Batch 1650: running avg loss = 0.150272
+    Batch 1700: running avg loss = 0.149399
+    Batch 1750: running avg loss = 0.149339
+    Batch 1800: running avg loss = 0.148390
+    Batch 1850: running avg loss = 0.147360
+    Batch 1900: running avg loss = 0.146711
+    Batch 1950: running avg loss = 0.146167
+    Batch 2000: running avg loss = 0.146477
+    Batch 2050: running avg loss = 0.146080
+    Batch 2100: running avg loss = 0.145827
+    Batch 2150: running avg loss = 0.145367
+
+==================================================
+  Validation Results
+==================================================
+  Validation loss:   0.144971
+  Batches evaluated: 2198
+  Val episodes:      30
+  Checkpoint:        ./outputs/pi0_pick_apple_lora/checkpoints/last/pretrained_model
+==================================================
+
+  Results saved to: ./outputs/pi0_pick_apple_lora/val_results.json
