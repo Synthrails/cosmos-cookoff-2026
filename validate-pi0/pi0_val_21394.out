@@ -1,0 +1,56 @@
+Split (seed=42): 268 train / 30 val
+Found 10 checkpoints: [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000]
+Device: cuda
+
+Loading normalizer stats...
+  Normalizer: policy_preprocessor_step_5_normalizer_processor.safetensors
+
+Loading base policy: lerobot/pi0_base
+The PI0 model is a direct port of the OpenPI implementation. 
+This implementation follows the original OpenPI structure for compatibility. 
+Original implementation: https://github.com/Physical-Intelligence/openpi
+Loading model from: lerobot/pi0_base
+✓ Loaded state dict from model.safetensors
+Remapped 777 state dict keys
+Warning: Could not remap state dict keys: Error(s) in loading state_dict for PI0Policy:
+	Missing key(s) in state_dict: "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight". 
+  Input features: ['observation.state', 'observation.images.cam_right_wrist', 'observation.images.cam_overhead']
+  Output features: ['action']
+Loading tokenizer...
+Loading validation dataset (30 episodes)...
+  8789 frames, fps=30, chunk_size=50
+
+============================================================
+  Evaluating 10 checkpoints
+============================================================
+
+  Step   1000: val_loss = 0.226408  (1604.4s)
+  Step   2000: val_loss = 0.225343  (1609.8s)
+  Step   3000: val_loss = 0.225351  (1609.8s)
+  Step   4000: val_loss = 0.225237  (1609.9s)
+  Step   5000: val_loss = 0.226307  (1610.0s)
+  Step   6000: val_loss = 0.226592  (1610.5s)
+  Step   7000: val_loss = 0.227224  (1610.5s)
+  Step   8000: val_loss = 0.226367  (1610.3s)
+  Step   9000: val_loss = 0.226585  (1610.4s)
+  Step  10000: val_loss = 0.227228  (1609.8s)
+
+Results saved to: ./outputs/pi0_pick_apple_lora/val_sweep_results.json
+
+============================================================
+      Step    Val Loss
+  --------  ----------
+      1000    0.226408
+      2000    0.225343
+      3000    0.225351
+      4000    0.225237
+      5000    0.226307
+      6000    0.226592
+      7000    0.227224
+      8000    0.226367
+      9000    0.226585
+     10000    0.227228
+============================================================
+
+  Best checkpoint: step 4000 (val_loss = 0.225237)
+  Plot saved to: ./outputs/pi0_pick_apple_lora/val_sweep_plot.png
