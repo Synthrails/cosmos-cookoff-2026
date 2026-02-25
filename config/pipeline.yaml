@@ -67,10 +67,5 @@ pipeline:
 
 # SAM3 Video tracking config (when segmentation_mode: "tracking")
 tracking:
-  keyframe_interval: 30          # Re-run Qwen every N frames (0 = first frame only)
+  role_search_interval: 30       # Re-run Qwen every N frames while Effector/Target missing
   score_threshold: 0.3           # Tracking confidence threshold
-  camera_types:                  # Per-camera type: "static" or "wrist"
-    # cam_0: "static"
-    # cam_4: "wrist"
-  wrist_keyframe_interval: 15    # Override for wrist cameras
-  reset_on_object_change: true   # Reset session when re-detected objects differ
