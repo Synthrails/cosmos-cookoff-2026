@@ -10,6 +10,9 @@ build/
 /data/
 /outputs/
 /checkpoints/
+/output_val/
+plots/
+*.out
 
 # Model weights and large files
 *.pt
