@@ -633,6 +633,7 @@ def test_tracking(
         frames,
         task,
         keyframe_interval=keyframe_interval,
+        role_search_interval=keyframe_interval,
     )
     total_time = time.time() - t0
 
@@ -744,6 +745,10 @@ def main():
         "--depth_model_id", type=str, default="depth-anything/DA3-BASE",
         help="Depth model: 'depth-anything/DA3-BASE', 'depth-anything/DA3-LARGE', etc.",
     )
+    parser.add_argument(
+        "--camera", type=str, default=None,
+        help="Camera substring filter for tracking test (e.g. 'cam_overhead'). Default: None (first camera).",
+    )
     args = parser.parse_args()
 
     # Append timestamp subdirectory so each run is easy to find
@@ -791,6 +796,7 @@ def main():
             depth_model_id=args.depth_model_id,
             keyframe_interval=args.keyframe_interval,
             max_frames=args.max_frames,
+            camera=args.camera,
         )
 
 

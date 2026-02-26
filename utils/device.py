@@ -12,6 +12,19 @@ def get_device() -> str:
     return "cpu"
 
 
+def get_model_dtype(device: str | None = None) -> torch.dtype:
+    """Return appropriate model dtype for the given device.
+
+    bfloat16 on CUDA (if supported), float32 otherwise.
+    MPS has incomplete bfloat16 support which produces NaNs.
+    """
+    if device is None:
+        device = get_device()
+    if device == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float32
+
+
 def clear_memory(device: str) -> None:
     """Free cached memory for the given device."""
     if device and device.startswith("cuda") and torch.cuda.is_available():
