@@ -177,14 +177,21 @@ def get_task_description(dataset_dir: str) -> str:
     return "Perform the robotic manipulation task"
 
 
+DEFAULT_GROUNDER_MODELS = {
+    "qwen": "Qwen/Qwen3-VL-8B-Instruct",
+    "cosmos": "nvidia/Cosmos-Reason2-8B",
+}
+
+
 def test_qwen_grounder(
     dataset_dir: str,
     output_dir: str,
     num_frames: int = 3,
     model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    grounder_type: str = "qwen",
 ) -> None:
-    """Test the Qwen3-VL grounder on sample frames from all cameras."""
-    from perception.qwen_grounder import QwenGrounder
+    """Test a grounder (Qwen or Cosmos) on sample frames from all cameras."""
+    from perception.grounder_factory import create_grounder
     from perception.visualize import (
         draw_bounding_boxes,
         save_grounding_visualization,
@@ -201,9 +208,9 @@ def test_qwen_grounder(
     camera_frames = extract_sample_frames(dataset_dir, num_frames=num_frames)
 
     # Load grounder
-    logger.info("Loading Qwen3-VL grounder (%s)...", model_id)
+    logger.info("Loading %s grounder (%s)...", grounder_type, model_id)
     t0 = time.time()
-    grounder = QwenGrounder(model_id=model_id)
+    grounder = create_grounder(grounder_type, model_id=model_id)
     logger.info("Grounder loaded in %.1fs", time.time() - t0)
 
     # Process each frame from each camera
@@ -298,13 +305,14 @@ def test_sam_segmenter(
     output_dir: str,
     num_frames: int = 3,
     qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    grounder_type: str = "qwen",
 ) -> None:
-    """Test SAM3 segmenter: run Qwen first to get boxes, then SAM3 for masks.
+    """Test SAM3 segmenter: run grounder first to get boxes, then SAM3 for masks.
 
-    Loads Qwen, gets bounding boxes, unloads Qwen, loads SAM3, segments.
+    Loads grounder, gets bounding boxes, unloads grounder, loads SAM3, segments.
     This sequential loading fits both models on one GPU.
     """
-    from perception.qwen_grounder import QwenGrounder
+    from perception.grounder_factory import create_grounder
     from perception.sam_segmenter import SAMSegmenter
     from perception.visualize import (
         save_grounding_visualization,
@@ -321,9 +329,9 @@ def test_sam_segmenter(
     cameras = sorted(camera_frames.keys())
     frame_indices = [idx for idx, _ in camera_frames[cameras[0]]]
 
-    # --- Phase 1: Qwen grounding ---
-    logger.info("=== Phase 1: Qwen3-VL Grounding ===")
-    grounder = QwenGrounder(model_id=qwen_model_id)
+    # --- Phase 1: Grounding ---
+    logger.info("=== Phase 1: %s Grounding ===", grounder_type)
+    grounder = create_grounder(grounder_type, model_id=qwen_model_id)
 
     grounding_results = {}  # {frame_idx: {cam: GroundingResult}}
     frame_images = {}       # {frame_idx: {cam: PIL.Image}}
@@ -442,8 +450,9 @@ def test_full_pipeline(
     qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
     observation_mode: str = "depth_only",
     depth_model_id: str = "depth-anything/DA3-BASE",
+    grounder_type: str = "qwen",
 ) -> None:
-    """Test the full grounding pipeline (Qwen → SAM3 → Depth)."""
+    """Test the full grounding pipeline (Grounder → SAM3 → Depth)."""
     from perception.grounding_pipeline import GroundingPipeline
     from perception.visualize import save_full_pipeline_visualization
 
@@ -451,6 +460,7 @@ def test_full_pipeline(
 
     task = get_task_description(dataset_dir)
     logger.info("Task: '%s'", task)
+    logger.info("Grounder: %s (%s)", grounder_type, qwen_model_id)
     logger.info("Observation mode: %s", observation_mode)
     logger.info("Depth model: %s", depth_model_id)
 
@@ -458,7 +468,8 @@ def test_full_pipeline(
     cameras = sorted(camera_frames.keys())
 
     pipeline = GroundingPipeline(
-        qwen_model_id=qwen_model_id,
+        grounder_type=grounder_type,
+        grounder_model_id=qwen_model_id,
         depth_model_id=depth_model_id,
         observation_mode=observation_mode,
     )
@@ -520,6 +531,7 @@ def test_tracking(
     keyframe_interval: int = 30,
     max_frames: int | None = None,
     camera: str | None = None,
+    grounder_type: str = "qwen",
 ) -> None:
     """Test SAM3 Video tracking on one episode.
 
@@ -621,7 +633,8 @@ def test_tracking(
 
     # Run tracking pipeline
     pipeline = GroundingPipeline(
-        qwen_model_id=qwen_model_id,
+        grounder_type=grounder_type,
+        grounder_model_id=qwen_model_id,
         depth_model_id=depth_model_id,
         observation_mode=observation_mode,
         segmentation_mode="tracking",
@@ -723,7 +736,15 @@ def main():
         choices=["qwen", "sam", "depth", "full", "tracking"],
     )
     parser.add_argument("--num_frames", type=int, default=3)
-    parser.add_argument("--model_id", type=str, default="Qwen/Qwen3-VL-8B-Instruct")
+    parser.add_argument(
+        "--grounder", type=str, default="qwen",
+        choices=["qwen", "cosmos"],
+        help="Grounder VLM: 'qwen' (Qwen3-VL) or 'cosmos' (Cosmos Reason 2)",
+    )
+    parser.add_argument(
+        "--model_id", type=str, default=None,
+        help="Grounder model ID (default: auto from --grounder)",
+    )
     parser.add_argument(
         "--observation_mode", type=str, default="hybrid",
         choices=["depth_only", "hybrid"],
@@ -751,6 +772,10 @@ def main():
     )
     args = parser.parse_args()
 
+    # Resolve default model_id based on grounder type
+    if args.model_id is None:
+        args.model_id = DEFAULT_GROUNDER_MODELS[args.grounder]
+
     # Append timestamp subdirectory so each run is easy to find
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     args.output_dir = os.path.join(args.output_dir, f"{args.stage}_{timestamp}")
@@ -762,6 +787,7 @@ def main():
             output_dir=args.output_dir,
             num_frames=args.num_frames,
             model_id=args.model_id,
+            grounder_type=args.grounder,
         )
     elif args.stage == "sam":
         test_sam_segmenter(
@@ -769,6 +795,7 @@ def main():
             output_dir=args.output_dir,
             num_frames=args.num_frames,
             qwen_model_id=args.model_id,
+            grounder_type=args.grounder,
         )
     elif args.stage == "depth":
         test_depth_estimator(
@@ -785,6 +812,7 @@ def main():
             qwen_model_id=args.model_id,
             observation_mode=args.observation_mode,
             depth_model_id=args.depth_model_id,
+            grounder_type=args.grounder,
         )
     elif args.stage == "tracking":
         test_tracking(
@@ -797,6 +825,7 @@ def main():
             keyframe_interval=args.keyframe_interval,
             max_frames=args.max_frames,
             camera=args.camera,
+            grounder_type=args.grounder,
         )
 
 

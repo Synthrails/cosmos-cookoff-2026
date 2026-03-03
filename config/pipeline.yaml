@@ -48,7 +48,13 @@ depth_estimator:
   # DA3 variants: DA3-BASE (120M, ~23ms/frame), DA3-LARGE (350M), DA3-GIANT (1.15B)
   model_id: "depth-anything/DA3-BASE"
 
+cosmos_grounder:
+  model_id: "nvidia/Cosmos-Reason2-8B"
+  max_new_tokens: 4096
+
 pipeline:
+  # Grounder type: "qwen" or "cosmos"
+  grounder_type: "qwen"
   # Observation mode: "depth_only" (colorized masked depth) or "hybrid" (side-by-side depth + RGB)
   observation_mode: "hybrid"
   # Which camera to use for grounded observations

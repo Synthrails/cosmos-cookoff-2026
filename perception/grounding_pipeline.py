@@ -20,11 +20,8 @@ from PIL import Image
 from utils.device import get_device
 
 from perception.depth_estimator import DepthEstimator
-from perception.qwen_grounder import (
-    DetectedObject,
-    GroundingResult,
-    QwenGrounder,
-)
+from perception.grounder_factory import create_grounder
+from perception.qwen_grounder import DetectedObject, GroundingResult
 from perception.sam_segmenter import SAMSegmenter, SegmentationResult
 from perception.sam_tracker import SAMTracker
 
@@ -110,7 +107,8 @@ class GroundingPipeline:
 
     def __init__(
         self,
-        qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+        grounder_type: str = "qwen",
+        grounder_model_id: str | None = None,
         sam_model_id: str = "facebook/sam3",
         depth_model_id: str = "depth-anything/DA3-BASE",
         device: str | None = None,
@@ -121,11 +119,15 @@ class GroundingPipeline:
         observation_mode: str = "depth_only",
         segmentation_mode: str = "per_frame",
         tracker_score_threshold: float = 0.3,
+        # Deprecated — kept for back-compat; prefer grounder_model_id
+        qwen_model_id: str | None = None,
     ):
         """Initialize pipeline configuration.
 
         Args:
-            qwen_model_id: Qwen3-VL model identifier.
+            grounder_type: ``"qwen"`` or ``"cosmos"``.
+            grounder_model_id: HuggingFace model ID for the grounder.
+                Defaults to the canonical ID for the chosen type.
             sam_model_id: SAM3 model identifier.
             depth_model_id: Depth Anything 3 model identifier.
             device: Device for inference. None = auto-detect.
@@ -139,6 +141,7 @@ class GroundingPipeline:
             segmentation_mode: "per_frame" (SAM3 per image) or
                 "tracking" (SAM3 Video streaming).
             tracker_score_threshold: Min score for tracked masks.
+            qwen_model_id: Deprecated alias for *grounder_model_id*.
         """
         if observation_mode not in self.VALID_OBSERVATION_MODES:
             raise ValueError(
@@ -154,18 +157,23 @@ class GroundingPipeline:
         self.segmentation_mode = segmentation_mode
         self._tracker_score_threshold = tracker_score_threshold
 
-        self._qwen_id = qwen_model_id
+        self._grounder_type = grounder_type
+        # Back-compat: qwen_model_id overrides grounder_model_id when set
+        self._grounder_model_id = qwen_model_id or grounder_model_id
         self._sam_id = sam_model_id
         self._depth_id = depth_model_id
 
-        self._grounder: QwenGrounder | None = None
+        self._grounder: object | None = None
         self._segmenter: SAMSegmenter | None = None
         self._depth_estimator: DepthEstimator | None = None
         self._tracker: SAMTracker | None = None
 
-    def _load_grounder(self) -> QwenGrounder:
+    def _load_grounder(self):
         if self._grounder is None:
-            self._grounder = QwenGrounder(model_id=self._qwen_id, device=self.device)
+            kwargs: dict = {"device": self.device}
+            if self._grounder_model_id is not None:
+                kwargs["model_id"] = self._grounder_model_id
+            self._grounder = create_grounder(self._grounder_type, **kwargs)
         return self._grounder
 
     def _unload_grounder(self) -> None:
