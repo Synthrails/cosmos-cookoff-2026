@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-DATASET_ROOT="/home/synthrails/grounded_vla_training/outputs/grounded-grab-things-lerobot"
+DATASET_ROOT="${1:?Usage: $0 <dataset-root-dir>}"
 OUTPUT_DIR="./outputs/train_pi0_lora"
 
-conda run -n env1 python -m lerobot.scripts.lerobot_train \
+conda run -n training python -m lerobot.scripts.lerobot_train \
     --policy.type=pi0 \
     --policy.pretrained_path=lerobot/pi0_base \
     --policy.push_to_hub=false \

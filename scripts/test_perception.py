@@ -729,7 +729,7 @@ def main():
     parser.add_argument("--dataset_dir", type=str, required=True)
     parser.add_argument(
         "--output_dir", type=str,
-        default="/home/synthrails/grounded_vla_training/outputs/perception_test",
+        default="outputs/perception_test",
     )
     parser.add_argument(
         "--stage", type=str, default="qwen",

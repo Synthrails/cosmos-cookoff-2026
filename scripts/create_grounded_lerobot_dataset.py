@@ -23,16 +23,12 @@ Usage:
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from PIL import Image
 from tqdm import tqdm
-
-# Append lerobot to path so we can import it
-sys.path.insert(0, "/home/synthrails/lerobot/src")
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 IMG_H, IMG_W = 480, 640

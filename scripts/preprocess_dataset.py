@@ -1001,7 +1001,7 @@ def main():
     )
     parser.add_argument(
         "--config", type=str,
-        default="/home/synthrails/grounded_vla_training/config/pipeline.yaml",
+        default="config/pipeline.yaml",
         help="Path to pipeline.yaml",
     )
     parser.add_argument(

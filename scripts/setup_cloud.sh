@@ -14,7 +14,7 @@
 #   bash setup_cloud.sh ~/gcs-key.json grounded-pick-apple-merged
 set -eo pipefail
 
-GCS_BUCKET="gs://grounded-vla-training"
+GCS_BUCKET="${GCS_BUCKET:-gs://your-gcs-bucket}"
 GCS_KEY_FILE="${1:-$HOME/gcs-key.json}"
 DATASET_NAME="${2:-}"
 VENV_DIR="$HOME/venv"

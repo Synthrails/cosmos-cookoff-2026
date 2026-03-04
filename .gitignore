@@ -8,11 +8,14 @@ build/
 
 # Data and outputs
 /data/
-/outputs/
+outputs/
 /checkpoints/
 /output_val/
 plots/
 *.out
+
+# External model repos
+Depth-Anything-3/
 
 # Model weights and large files
 *.pt
