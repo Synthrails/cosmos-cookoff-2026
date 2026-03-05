@@ -2,7 +2,7 @@
 """Convert grounded PNGs + original parquet data into a LeRobot v3.0 image dataset.
 
 Reads the grounded observations (colorized masked depth PNGs from the
-Qwen3-VL -> SAM3 -> DA3 pipeline) and combines them with the original
+Cosmos Reason 2 -> SAM3 -> DA3 pipeline) and combines them with the original
 dataset's state/action data to produce a self-contained LeRobot dataset
 suitable for policy training.
 
@@ -35,15 +35,34 @@ IMG_H, IMG_W = 480, 640
 
 
 def load_tasks(dataset_dir: Path) -> dict[int, str]:
-    """Load task_index -> task_description mapping from tasks.parquet."""
-    tasks_df = pd.read_parquet(dataset_dir / "meta" / "tasks.parquet")
-    # tasks.parquet has task descriptions as the index and task_index as a column
-    return {int(row["task_index"]): desc for desc, row in tasks_df.iterrows()}
+    """Load task_index -> task_description mapping (v2.0 jsonl or v3.0 parquet)."""
+    tasks_parquet = dataset_dir / "meta" / "tasks.parquet"
+    tasks_jsonl = dataset_dir / "meta" / "tasks.jsonl"
+    if tasks_parquet.exists():
+        tasks_df = pd.read_parquet(tasks_parquet)
+        return {int(row["task_index"]): desc for desc, row in tasks_df.iterrows()}
+    elif tasks_jsonl.exists():
+        tasks = {}
+        with open(tasks_jsonl) as f:
+            for line in f:
+                entry = json.loads(line)
+                tasks[int(entry["task_index"])] = entry["task"]
+        return tasks
+    else:
+        raise FileNotFoundError(f"No tasks file found in {dataset_dir / 'meta'}")
 
 
 def load_data(dataset_dir: Path) -> pd.DataFrame:
-    """Load the main data parquet with all frame metadata."""
-    return pd.read_parquet(dataset_dir / "data" / "chunk-000" / "file-000.parquet")
+    """Load the main data parquet(s) — v3.0 single file or v2.0 per-episode."""
+    v3_path = dataset_dir / "data" / "chunk-000" / "file-000.parquet"
+    if v3_path.exists():
+        return pd.read_parquet(v3_path)
+    # v2.0: concatenate per-episode parquets
+    chunk_dir = dataset_dir / "data" / "chunk-000"
+    parquets = sorted(chunk_dir.glob("episode_*.parquet"))
+    if parquets:
+        return pd.concat([pd.read_parquet(p) for p in parquets], ignore_index=True)
+    raise FileNotFoundError(f"No data parquets found in {chunk_dir}")
 
 
 def get_grounded_image(
@@ -156,12 +175,12 @@ def main():
     task_indices = data_df["task_index"].values
     global_indices = data_df["index"].values
 
-    # Determine num_joints from data if not specified
-    if num_joints is None:
-        num_joints = len(np.array(states[0], dtype=np.float32)[joint_slice])
+    # Determine dimensions from data if not specified
+    num_state = len(np.array(states[0], dtype=np.float32)[joint_slice])
+    num_action = len(np.array(actions[0], dtype=np.float32))
 
     print(f"\n  Cameras: {cameras}")
-    print(f"  Joint range: {joint_slice} ({num_joints} joints)")
+    print(f"  State dim: {num_state}, Action dim: {num_action}")
 
     # Define features
     features = {}
@@ -173,22 +192,21 @@ def main():
         }
     features["observation.state"] = {
         "dtype": "float32",
-        "shape": (num_joints,),
-        "names": [f"joint_{i}" for i in range(num_joints)],
+        "shape": (num_state,),
+        "names": [f"joint_{i}" for i in range(num_state)],
     }
     features["action"] = {
         "dtype": "float32",
-        "shape": (num_joints,),
-        "names": [f"action_joint_{i}" for i in range(num_joints)],
+        "shape": (num_action,),
+        "names": [f"action_{i}" for i in range(num_action)],
     }
 
-    dataset_root = output_dir / args.repo_id
-    print(f"\nCreating LeRobot dataset at: {dataset_root}")
+    print(f"\nCreating LeRobot dataset at: {output_dir}")
     dataset = LeRobotDataset.create(
         repo_id=args.repo_id,
         fps=args.fps,
         features=features,
-        root=dataset_root,
+        root=output_dir,
         robot_type="openarm",
         use_videos=False,
         image_writer_threads=4,
@@ -227,7 +245,7 @@ def main():
         frame = {
             "task": tasks[task_idx],
             "observation.state": np.array(states[i], dtype=np.float32)[joint_slice],
-            "action": np.array(actions[i], dtype=np.float32)[joint_slice],
+            "action": np.array(actions[i], dtype=np.float32),
         }
 
         # Load grounded images for each camera
@@ -258,7 +276,7 @@ def main():
     # Print summary
     total_camera_frames = total_frames * len(cameras)
     print(f"\nConversion complete!")
-    print(f"  Output: {dataset_root}")
+    print(f"  Output: {output_dir}")
     print(f"  Total frames: {total_frames}")
     print(f"  Episodes: {num_episodes}")
     print(f"  Camera-frames breakdown ({total_camera_frames} total):")

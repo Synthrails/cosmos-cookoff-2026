@@ -5,24 +5,39 @@ bounding boxes of task-relevant objects with semantic roles.
 Cosmos Reason 2 (nvidia/Cosmos-Reason2-8B) is a Qwen3-VL fine-tune that
 uses chain-of-thought reasoning (<think>...</think>) before producing its
 answer.  The prompt and output parsing account for this.
-
-Outputs the same GroundingResult / DetectedObject types as QwenGrounder,
-so the two are interchangeable in the pipeline.
 """
 
 import json
 import logging
 import re
+from dataclasses import dataclass, field
 
 import torch
 from PIL import Image
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
 
 from perception.grounding_prompt import build_grounding_prompt
-from perception.qwen_grounder import DetectedObject, GroundingResult
 from utils.device import clear_memory, get_device
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DetectedObject:
+    """A single detected object with its role, name, and bounding box."""
+    role: str               # Effector, Target, Receptacle, Obstacle
+    object_name: str        # Human-readable name (e.g., "soda can")
+    bbox: list[float]       # [x_min, y_min, x_max, y_max] in pixel coords
+
+
+@dataclass
+class GroundingResult:
+    """Result from the grounder for a single image."""
+    objects: list[DetectedObject] = field(default_factory=list)
+    raw_response: str = ""
+    success: bool = True
+    error_message: str = ""
+
 
 # Cosmos Reason 2 (like Qwen3-VL) uses a 0-1000 normalized coordinate system
 QWEN_COORD_SCALE = 1000
@@ -41,7 +56,7 @@ def parse_cosmos_response(
     """Parse Cosmos Reason 2 response and convert boxes to pixel coordinates.
 
     Strips chain-of-thought <think> blocks, then extracts the JSON array
-    of detected objects (same schema as Qwen).
+    of detected objects (same schema as grounder).
 
     Args:
         raw_text: Raw text output from Cosmos Reason 2.
@@ -106,8 +121,6 @@ def parse_cosmos_response(
 class CosmosGrounder:
     """Wraps Cosmos Reason 2 (Qwen3-VL fine-tune) to detect and localize
     task-relevant objects.
-
-    Drop-in replacement for QwenGrounder — same ``ground()`` interface.
 
     Usage:
         grounder = CosmosGrounder(model_id="nvidia/Cosmos-Reason2-8B")

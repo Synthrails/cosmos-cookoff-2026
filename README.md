@@ -1,13 +1,29 @@
-# Grounded Perception for Robust Robot Learning
+# FactoryLens: Grounded Warehouse Manipulation
 
 > **NVIDIA Cosmos Cookoff 2026 Submission**
 
-| | |
-|---|---|
-| **Model** | NVIDIA Cosmos Reason 2 (8B VLM with chain-of-thought spatial reasoning) |
-| **Application** | Warehouse pick-and-place robotics |
-| **What it does** | Visual grounding for robust VLA training — less data, better generalization |
-| **Key insight** | Replace raw RGB observations with grounded masked depth, making policies invariant to lighting, appearance, and background changes |
+## Overview
+
+<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; color: #333;">
+  <thead>
+    <tr style="background-color: #d3d3d3; color: #000000; text-align: left;">
+      <th style="padding: 12px; border: 1px solid #ccc; font-weight: bold;">Model</th>
+      <th style="padding: 12px; border: 1px solid #ccc; font-weight: bold;">Workload</th>
+      <th style="padding: 12px; border: 1px solid #ccc; font-weight: bold;">Use Case</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="padding: 12px; border: 1px solid #ccc;">
+        <a href="https://huggingface.co/nvidia/Cosmos-Reason2-8B" style="color: #0066cc;">Cosmos Reason 2 8B</a>
+      </td>
+      <td style="padding: 12px; border: 1px solid #ccc;">Inference</td>
+      <td style="padding: 12px; border: 1px solid #ccc;">Grounded perception for warehouse pick-and-place robotics</td>
+    </tr>
+  </tbody>
+</table>
+
+Robot policies trained on raw RGB overfit to visual appearance: small shifts in lighting, backgrounds, and textures can cause erratic and even violent robot behaviors that cause damage to warehouse goods. Fixing this typically requires massive datasets to capture visual variability. This pipeline uses Cosmos Reason 2's spatial reasoning to identify task-relevant objects, then replaces RGB observations with grounded masked depth that captures only spatial structure. The result is smoother policies that generalize across environments with less training data.
 
 ---
 
@@ -18,31 +34,114 @@
 
 ---
 
-## Why Grounding Matters
+## Challenges: Why Grounding Matters
 
 Standard Vision-Language-Action (VLA) policies trained on raw RGB images learn to associate **pixel appearance** with actions. This makes them brittle:
 
 - **Lighting changes** (day vs. night, shadows, overhead vs. natural light) shift pixel distributions
 - **Background clutter** (different tables, walls, objects nearby) confuses learned features
-- **Texture/color variation** (same object in different colors, reflective surfaces) breaks recognition
+- **Texture/color/orientation variation** (same object in different colors, rotated, or viewed from a new angle) breaks recognition
 
 **Grounded depth** solves this by keeping only what matters: the **spatial structure** of task-relevant objects. The pipeline:
 
-1. Identifies task-relevant objects by semantic role (gripper, target object, destination)
-2. Segments them precisely from the background
-3. Estimates depth and masks out everything irrelevant
-4. Produces a colorized depth image showing only spatial relationships
+1. **Identifies task-relevant objects** by semantic role (gripper, target object, destination)
+2. **Segments** them precisely from the background
+3. **Estimates depth and masks** out everything irrelevant
+4. **Produces a colorized depth image** showing only spatial relationships
 
-The result: policies that generalize across environments with **less training data**, because they learn spatial manipulation skills rather than appearance matching.
+The result: policies are **smoother** and generalize across environments with **less training data**, because they learn spatial manipulation skills rather than appearance matching.
+
+---
+
+## Data Curation
+
+> **Note:** Our training dataset is not publicly released. The pipeline works with any LeRobot v3.0 dataset — see [Try It Yourself: BridgeData V2](#try-it-yourself-bridgedata-v2) for a walkthrough using a public dataset.
+
+### Source Dataset
+
+The training data comes from a bimanual robot operating in a warehouse setting. Episodes are recorded via teleoperation in [LeRobot v3.0](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3) format, capturing multi-camera video (overhead, left wrist, right wrist) and joint states at 30 fps. Although the robot has 16-DOF (both arms), only the right arm (8-DOF) is used for pick-and-place — the dataset is cleaned to keep only right-arm joints.
+
+### Curation Pipeline
+
+Raw teleoperation recordings are transformed into grounded training data through a 5-step pipeline:
+
+1. **Frame Extraction** — Video frames are decoded from per-camera MP4 files using episode boundary metadata to correctly index multi-episode recordings.
+
+2. **Object Grounding** — Cosmos Reason 2 receives each frame alongside the task instruction (e.g. *"Pick up the fruit and place it in the bin*) and uses chain-of-thought reasoning to identify task-relevant objects. Each object is classified by role — **Effector** (gripper), **Target** (object to manipulate), or **Receptacle** (destination) — and localized with a bounding box.
+
+3. **Segmentation & Tracking** — On keyframes, SAM3 PCS converts bounding boxes into precise pixel-level masks. Between keyframes, SAM3 Video Tracker propagates masks temporally using motion and appearance cues. If tracked objects are lost, re-detection is triggered adaptively.
+
+4. **Depth Estimation & Masking** — Depth Anything 3 estimates monocular depth on the full unmasked frame (preserving scene-level spatial context), then segmentation masks are applied to zero out background regions.
+
+5. **Colorization & Output** — Masked depth maps are colorized (turbo colormap: blue = near, red = far) and saved as the final grounded observation PNGs alongside raw depth arrays and per-frame metadata.
+
+### Output Format
+
+Each processed dataset produces:
+
+```
+output/
+├── grounded/          # Colorized masked depth PNGs [480x640x3 uint8]
+├── depth_raw/         # Raw masked depth arrays [480x640 float32 .npy]
+├── meta/              # Per-frame JSON (success, detected objects, timings)
+└── preprocessing_summary.json
+```
+
+The grounded PNGs are then combined with the original state/action data to create a self-contained LeRobot dataset for policy training (see [Step 2](#step-2-create-grounded-lerobot-dataset)).
+
+### Try It Yourself: BridgeData V2
+
+We provide a download script that pulls a small subset (~240 episodes, ~100 MB) of [BridgeData V2](https://rail-berkeley.github.io/bridgedata/) from HuggingFace. (This allows you to avoid downloading the full 411 GB dataset). The subset includes 4 tabletop pick-and-place tasks across varied surface textures:
+
+- `put_banana_in_colander` (dark wood table) — 44 episodes
+- `put_spatula_on_cutting_board` (dark wood table) — 22 episodes
+- `put_cucumber_in_cup` (light wood table) — 43 episodes
+- `put_sushi_on_plate` (white table) — 131 episodes
+
+These tasks demonstrate the kind of appearance variation that grounded depth handles well, where the robot uses the same manipulation skills across different backgrounds and objects.
+
+> **Prerequisite:** Complete the [Environment Setup](#environment-setup) first to create the `grounding` and `training` conda environments.
+
+**1. Download the subset** (uses [IPEC-COMMUNITY/bridge_orig_lerobot](https://huggingface.co/datasets/IPEC-COMMUNITY/bridge_orig_lerobot) on HuggingFace):
+
+```bash
+conda activate training
+python scripts/download_bridge_subset.py --output_dir ./datasets/bridge_v2_subset
+```
+
+**2. Run the perception pipeline** on the downloaded subset:
+
+```bash
+conda activate grounding
+python -m scripts.preprocess_dataset \
+  --dataset_dir ./datasets/bridge_v2_subset \
+  --output_dir ./outputs/bridge_v2_grounded \
+  --config config/pipeline.yaml
+```
+
+**3. Create the grounded LeRobot dataset:**
+
+```bash
+conda activate training
+python -m scripts.create_grounded_lerobot_dataset \
+  --dataset_dir ./datasets/bridge_v2_subset \
+  --grounded_dir ./outputs/bridge_v2_grounded \
+  --output_dir ./datasets/local/bridge-v2-grounded \
+  --repo_id local/bridge-v2-grounded \
+  --cameras image_0 image_1 image_2 image_3 \
+  --fps 5
+```
+
+> **Note:** The downloaded subset uses stats from the full BridgeData V2 dataset. If you plan to train a policy or deploy on a robot, recompute stats with: `python scripts/recompute_stats.py ./datasets/bridge_v2_subset`
 
 ---
 
 ## Architecture
 
 ```
-RGB Frame + Task Instruction ("pick up the apple and place it in the tray")
-        |
-        v
+RGB Frame + Task Instruction ("Pick up the apple and place it in the tray")
+                 |
+                 v
 +----------------------------------+
 |  Cosmos Reason 2 (8B)            |  Chain-of-thought reasoning to detect
 |  Visual Grounder                 |  task-relevant objects with semantic roles
@@ -77,12 +176,12 @@ RGB Frame + Task Instruction ("pick up the apple and place it in the tray")
                  v
 +----------------------------------+
 |  Grounded Observation (PNG)      |  Only task-relevant spatial structure
-|  [480 x 640 x 3] uint8          |  Fed to policy for training/inference
+|  [480 x 640 x 3] uint8           |  Fed to policy for training/inference
 +----------------------------------+
                  |
                  v
 +----------------------------------+
-|  Pi-0 + LoRA (~3.3B params)     |  Fine-tuned with flow matching loss
+|  Pi-0 + LoRA (~3.3B params)      |  Fine-tuned with flow matching loss
 |  Vision-Language-Action Policy   |  Only ~0.27% params trainable (~9M)
 +----------------------------------+
 ```
@@ -91,9 +190,9 @@ RGB Frame + Task Instruction ("pick up the apple and place it in the tray")
 
 Rather than running the full detection + segmentation pipeline on every frame (slow, ~7s/frame), we use a **track-then-detect** approach:
 
-1. **Keyframes** (every ~30 frames): Run Cosmos Reason 2 to detect objects, then SAM3 PCS to segment them
-2. **Intermediate frames**: SAM3 Video Tracker propagates masks temporally using motion and appearance cues
-3. **Adaptive re-detection**: If tracked objects are lost (confidence drops), trigger early re-detection
+1. **First frame**: Run Cosmos Reason 2 to detect objects, then SAM3 PCS to segment them
+2. **Subsequent frames**: SAM3 Video Tracker propagates masks temporally using motion and appearance cues
+3. **Adaptive re-detection**: If tracked objects are lost (confidence drops), re-run detection every ~30 frames until objects are reacquired
 
 This achieves **3-5x speedup** with minimal quality loss, making it practical to process large datasets.
 
@@ -101,13 +200,33 @@ This achieves **3-5x speedup** with minimal quality loss, making it practical to
 
 ## Setup & Deployment
 
-### Prerequisites
+### System Requirements
 
-- **GPU**: NVIDIA GPU with 12GB+ VRAM (24GB+ recommended for `--keep_all_loaded`)
-- **Python**: 3.11
-- **CUDA**: 12.4+
+**Python**: 3.11 &nbsp;|&nbsp; **Conda** &nbsp;|&nbsp; **CUDA**: 12.4+ (recommended)
+
+***Preprocessing Requirements (Grounding Pipeline)***
+
+The pipeline loads 4 models (Cosmos Reason 2, SAM3 PCS, SAM3 Tracker, Depth Anything 3). They can run sequentially on less VRAM or co-resident for faster throughput.
+
+| Configuration | GPU Memory | Speed |
+|---|---|---|
+| Sequential (default) | 12 GB | ~1-2s/frame |
+| All models loaded (`--keep_all_loaded`) | 24 GB | ~0.15-0.5s/frame |
+| Apple Silicon (MPS) | 36 GB unified | ~3-4s/frame |
+
+
+***Training Requirements (Pi-0 + LoRA)***
+
+Fine-tunes Pi-0 (~3.3B params) with LoRA (~9M trainable, ~0.27%). Only 1 GPU required.
+
+| GPU | Dataset | Training Time |
+|---|---|---|
+| 1x H200 (141 GB) | 459 episodes | ~3 hours |
+| 1x A100 (80 GB) | 459 episodes | ~5.5 hours |
 
 ### Environment Setup
+
+If you don't have conda installed, install [Miniconda](https://docs.anaconda.com/miniconda/install/).
 
 **Preprocessing environment** (grounding pipeline):
 
@@ -115,14 +234,20 @@ This achieves **3-5x speedup** with minimal quality loss, making it practical to
 conda create -n grounding python=3.11
 conda activate grounding
 
+# On NVIDIA GPUs:
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# On macOS (MPS) — use default PyPI, not the CUDA index:
+# pip install torch torchvision
+
 pip install transformers accelerate
-pip install pyav pillow numpy scipy pandas pyarrow pyyaml tqdm
+pip install av pillow numpy scipy pandas pyarrow pyyaml tqdm matplotlib
 
 # Depth Anything 3
 git clone https://github.com/ByteDance-Seed/Depth-Anything-3.git
 cd Depth-Anything-3 && pip install -e . && cd ..
 ```
+
+> **macOS:** If Depth Anything 3 fails to install or preprocessing crashes with a `moviepy` error, see [Troubleshooting](#depth-anything-3-fails-to-install-on-macos-xformers).
 
 **Training environment** (requires different `transformers` version):
 
@@ -130,19 +255,27 @@ cd Depth-Anything-3 && pip install -e . && cd ..
 conda create -n training python=3.11
 conda activate training
 
+# On NVIDIA GPUs:
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+# On macOS (MPS) — use default PyPI, not the CUDA index:
+# pip install torch torchvision
+
 pip install "transformers @ git+https://github.com/huggingface/transformers.git@fix/lerobot_openpi" \
     --force-reinstall --no-deps
 pip install "tokenizers>=0.21,<0.22" "peft>=0.17.0"
 pip install "lerobot @ git+https://github.com/huggingface/lerobot.git"
 pip install wandb scipy
+
+# Optional: log in to WandB for training metrics (https://wandb.ai/authorize)
+# You can skip this if you don't need experiment tracking.
+wandb login
 ```
 
 ### End-to-End Workflow
 
 #### Step 1: Preprocess Dataset (Grounding Pipeline)
 
-Run the perception pipeline on your recorded LeRobot dataset to produce grounded observations:
+Run the perception pipeline on your LeRobot dataset to produce grounded observations. If you don't have your own dataset, see [Try It Yourself: BridgeData V2](#try-it-yourself-bridgedata-v2) to download a public subset.
 
 ```bash
 conda activate grounding
@@ -151,19 +284,17 @@ python -m scripts.preprocess_dataset \
     --dataset_dir /path/to/lerobot/dataset \
     --output_dir /path/to/output \
     --config config/pipeline.yaml \
-    --segmentation_mode tracking \
     --keep_all_loaded
 ```
 
 | Flag | Description |
 |------|-------------|
-| `--dataset_dir` | Path to your LeRobot v3.0 dataset |
+| `--dataset_dir` | Path to your LeRobot dataset (v2.0 or v3.0) |
 | `--output_dir` | Where to save grounded PNGs, raw depth, and metadata |
 | `--config` | Path to `config/pipeline.yaml` |
-| `--segmentation_mode` | `tracking` (recommended, 3-5x faster) or `per_frame` |
 | `--keep_all_loaded` | Keep all models on GPU simultaneously (~40GB VRAM, faster) |
 | `--camera` | Process one camera only (e.g. `observation.images.cam_0`) |
-| `--model_id` | Override grounder model (e.g. `Qwen/Qwen3-VL-2B-Instruct` for speed) |
+| `--model_id` | Override Cosmos model ID |
 
 Output:
 ```
@@ -188,9 +319,18 @@ python -m scripts.create_grounded_lerobot_dataset \
     --grounded_dir /path/to/preprocessed/output \
     --output_dir /path/to/output \
     --repo_id my-grounded-dataset \
-    --cameras cam_0 cam_2 \
-    --joint_range 8 16
+    --cameras cam_overhead cam_right_wrist \
+    --fps 30
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--dataset_dir` | Path to the original LeRobot dataset (source of state/action data) |
+| `--grounded_dir` | Path to preprocessing output from Step 1 |
+| `--output_dir` | Root output directory. Dataset created at `<output_dir>/<repo_id>/` |
+| `--repo_id` | Name for the output dataset |
+| `--cameras` | Camera names to include (e.g. `cam_overhead cam_right_wrist`) |
+| `--fps` | Dataset frame rate (default: 30) |
 
 #### Step 3: Train Pi-0 with LoRA
 
@@ -223,6 +363,42 @@ bash scripts/train_grounded.sh pi0 \
 
 For cloud training, use `scripts/setup_cloud.sh` to bootstrap a GPU VM with all dependencies.
 
+#### Pre-trained Checkpoint
+
+We provide a pre-trained Pi-0 LoRA checkpoint fine-tuned on our grounded pick-and-place dataset (459 episodes, 10K steps). The checkpoint is a LoRA adapter (~36 MB) that loads on top of the `lerobot/pi0_base` foundation model.
+
+***Hardware Requirement:*** This checkpoint is trained for the [OpenArm](https://openarm.dev/) robot with a specific camera setup. To run meaningful inference, you need the same hardware:
+
+| Input | Details |
+|-------|---------|
+| `cam_overhead` | Overhead camera (480 x 640) |
+| `cam_right_wrist` | Right wrist-mounted camera (480 x 640) |
+| `observation.state` | 8-DOF joint state |
+| **Output** | |
+| `action` | 8-DOF joint action (50-step action chunk) |
+
+**Running inference:**
+
+```python
+import torch
+from lerobot.policies.pi0.modeling_pi0 import PI0Policy
+
+# Load the fine-tuned policy
+policy = PI0Policy.from_pretrained("pretrained/")
+policy.eval()
+policy.to("cuda")  # or "mps" on Mac
+
+# In your robot control loop:
+# observation = {
+#     "observation.images.cam_overhead": torch.Tensor (1, 3, 480, 640),
+#     "observation.images.cam_right_wrist": torch.Tensor (1, 3, 480, 640),
+#     "observation.state": torch.Tensor (1, 8),
+# }
+action = policy.select_action(observation)  # returns (8,) tensor
+```
+
+The policy uses MEAN_STD normalization for state/action values. The normalizer stats are bundled with the checkpoint, so no extra configuration is needed. Just call `from_pretrained` and go.
+
 ---
 
 ## Configuration
@@ -241,9 +417,7 @@ depth_estimator:
   model_id: "depth-anything/DA3-BASE"     # 120M params, ~23ms/frame
 
 pipeline:
-  grounder_type: "cosmos"                 # "cosmos" or "qwen"
   observation_mode: "depth_only"          # "depth_only" or "hybrid"
-  segmentation_mode: "tracking"           # "tracking" or "per_frame"
 
 tracking:
   role_search_interval: 30                # Re-detect every N frames
@@ -262,7 +436,7 @@ model:
 training:
   learning_rate: 1.0e-5
   batch_size: 128
-  max_steps: 50000
+  max_steps: 10000
   warmup_steps: 1000
   mixed_precision: "bf16"
 ```
@@ -288,10 +462,8 @@ training:
 │   ├── training.yaml                   # Base training config
 │   └── training_pi0.yaml              # Pi-0 LoRA training config
 ├── perception/
-│   ├── grounding_pipeline.py           # Orchestrates all models (per_frame & tracking)
-│   ├── cosmos_grounder.py              # Cosmos Reason 2 visual grounder
-│   ├── qwen_grounder.py               # Qwen3-VL visual grounder (alternative)
-│   ├── grounder_factory.py             # Factory for swappable grounders
+│   ├── grounding_pipeline.py           # Orchestrates all models (tracking mode)
+│   ├── cosmos_grounder.py              # Cosmos Reason 2 visual grounder + shared types
 │   ├── grounding_prompt.py             # Shared grounding prompt template
 │   ├── sam_segmenter.py                # SAM3 PCS keyframe segmentation
 │   ├── sam_tracker.py                  # SAM3 Video mask propagation
@@ -332,5 +504,74 @@ python -m scripts.make_episode_video \
 python -m scripts.test_perception \
     --dataset_dir /path/to/dataset \
     --stage full \
-    --num_frames 3
+    --num_frames 60
+```
+
+---
+
+## Troubleshooting
+
+### Depth Anything 3 fails to install on macOS (xformers)
+
+DA3 lists `xformers` as a dependency, but xformers does not support macOS/MPS. Replace the `pip install -e .` step in [Environment Setup](#environment-setup) with:
+
+```bash
+cd Depth-Anything-3
+pip install -e . --no-deps
+pip install einops omegaconf safetensors huggingface-hub opencv-python-headless addict evo
+```
+
+DA3 already has a pure PyTorch fallback for xformers — it will work without it. You'll see pip warnings about missing dependencies (e.g. `e3nn`, `open3d`, `opencv-python`) — these are safe to ignore, as they're only needed for DA3's visualization and 3D reconstruction features, not depth estimation.
+
+After installing, you also need to patch DA3's export module to avoid import errors (`moviepy`, `pycolmap`, etc.) during preprocessing. Edit `Depth-Anything-3/src/depth_anything_3/utils/export/__init__.py` and wrap each import in a try/except:
+
+```python
+try:
+    from depth_anything_3.utils.export.gs import export_to_gs_ply, export_to_gs_video
+except ImportError:
+    export_to_gs_ply = None
+    export_to_gs_video = None
+
+try:
+    from .colmap import export_to_colmap
+except ImportError:
+    export_to_colmap = None
+
+# ... same pattern for .glb, .depth_vis, .feat_vis, .npz
+```
+
+These export modules aren't needed for depth estimation — only for DA3's 3D reconstruction features.
+
+### LeRobot "Repository Not Found" with local datasets
+
+LeRobot expects `repo_id` in a two-part `folder/dataset-name` format (e.g. `local/my-dataset`). If you pass just a name like `my-dataset`, it tries to find it on HuggingFace Hub and fails with a 404.
+
+The fix is to place your dataset inside a subfolder:
+
+```bash
+# Move your dataset into a local/ subfolder
+mkdir -p ~/data/local
+mv ~/data/my-dataset ~/data/local/
+
+# Now train — the script derives repo_id automatically
+bash scripts/train_pi0.sh ~/data/local/my-dataset
+```
+
+### WandB / HuggingFace login not found during training
+
+If training fails with a WandB or HuggingFace authentication error even though you've already logged in, your credentials may not be visible in the current shell session. This commonly happens when using `tmux`, `screen`, or a new SSH connection. Re-run the login commands in the same shell where you launch training:
+
+```bash
+wandb login
+huggingface-cli login
+bash scripts/train_pi0.sh ~/data/local/my-dataset
+```
+
+### Training crashes and won't restart
+
+If training crashes and you try to re-run the same command, LeRobot may fail because the output directory already exists from the previous run. Delete it before retrying:
+
+```bash
+rm -rf ./outputs/train_pi0_lora
+bash scripts/train_pi0.sh ~/data/local/my-dataset
 ```

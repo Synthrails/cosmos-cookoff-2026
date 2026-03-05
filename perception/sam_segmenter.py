@@ -1,5 +1,5 @@
 """
-SAM3 Segmenter: Takes an RGB image and bounding boxes from the Qwen grounder,
+SAM3 Segmenter: Takes an RGB image and bounding boxes from the grounder,
 returns instance segmentation masks for each detected object.
 
 Uses bounding box prompts (not text prompts) for precise segmentation
@@ -17,7 +17,7 @@ from transformers import Sam3Model, Sam3Processor
 
 from utils.device import clear_memory, get_device
 
-from perception.qwen_grounder import DetectedObject
+from perception.cosmos_grounder import DetectedObject
 
 logger = logging.getLogger(__name__)
 

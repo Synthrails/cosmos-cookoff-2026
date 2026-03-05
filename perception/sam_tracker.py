@@ -2,7 +2,7 @@
 SAM3 Video Tracker: Propagates segmentation masks across video frames.
 
 Uses Sam3TrackerVideoModel + Sam3TrackerVideoProcessor for mask-conditioned
-video tracking.  On keyframes, SAM3 PCS produces masks from Qwen bounding
+video tracking.  On keyframes, SAM3 PCS produces masks from grounder bounding
 boxes.  Those masks are fed into a tracking session via
 ``processor.add_inputs_to_inference_session`` so that the tracker can
 propagate them to subsequent frames.
@@ -108,7 +108,7 @@ class SAMTracker:
         Args:
             session: Sam3VideoInferenceSession from :meth:`create_mask_session`.
             frame: Keyframe RGB PIL Image.
-            pcs_masks: Masks from SAMSegmenter (PCS with Qwen boxes).
+            pcs_masks: Masks from SAMSegmenter (PCS with grounder boxes).
             frame_idx: Frame index within the session (usually 0 for a
                 fresh session).
         """

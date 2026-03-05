@@ -4,10 +4,10 @@ Test the perception pipeline components on sample frames from the dataset.
 Usage:
     python -m scripts.test_perception \
         --dataset_dir /path/to/dataset \
-        --stage qwen \
+        --stage grounder \
         --num_frames 3
 
-Stages: qwen, sam, depth, full, tracking
+Stages: grounder, sam, depth, full, tracking
 """
 
 import argparse
@@ -177,21 +177,14 @@ def get_task_description(dataset_dir: str) -> str:
     return "Perform the robotic manipulation task"
 
 
-DEFAULT_GROUNDER_MODELS = {
-    "qwen": "Qwen/Qwen3-VL-8B-Instruct",
-    "cosmos": "nvidia/Cosmos-Reason2-8B",
-}
-
-
-def test_qwen_grounder(
+def test_grounder(
     dataset_dir: str,
     output_dir: str,
     num_frames: int = 3,
-    model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
-    grounder_type: str = "qwen",
+    model_id: str = "nvidia/Cosmos-Reason2-8B",
 ) -> None:
-    """Test a grounder (Qwen or Cosmos) on sample frames from all cameras."""
-    from perception.grounder_factory import create_grounder
+    """Test the Cosmos Reason 2 grounder on sample frames from all cameras."""
+    from perception.cosmos_grounder import CosmosGrounder
     from perception.visualize import (
         draw_bounding_boxes,
         save_grounding_visualization,
@@ -208,9 +201,9 @@ def test_qwen_grounder(
     camera_frames = extract_sample_frames(dataset_dir, num_frames=num_frames)
 
     # Load grounder
-    logger.info("Loading %s grounder (%s)...", grounder_type, model_id)
+    logger.info("Loading Cosmos grounder (%s)...", model_id)
     t0 = time.time()
-    grounder = create_grounder(grounder_type, model_id=model_id)
+    grounder = CosmosGrounder(model_id=model_id)
     logger.info("Grounder loaded in %.1fs", time.time() - t0)
 
     # Process each frame from each camera
@@ -255,7 +248,7 @@ def test_qwen_grounder(
 
             # Save individual camera visualization
             vis_path = os.path.join(
-                output_dir, f"qwen_frame{frame_idx:04d}_{cam_short}.png"
+                output_dir, f"grounder_frame{frame_idx:04d}_{cam_short}.png"
             )
             save_grounding_visualization(
                 img, result, vis_path,
@@ -263,7 +256,7 @@ def test_qwen_grounder(
             )
 
         # Save multi-camera grid for this frame
-        grid_path = os.path.join(output_dir, f"qwen_frame{frame_idx:04d}_all_cameras.png")
+        grid_path = os.path.join(output_dir, f"grounder_frame{frame_idx:04d}_all_cameras.png")
         save_multi_camera_grounding(
             frame_images, frame_results, grid_path,
             title=f"Frame {frame_idx} | Task: {task}",
@@ -290,7 +283,7 @@ def test_qwen_grounder(
                 "raw_response": result.raw_response,
             }
 
-    json_path = os.path.join(output_dir, "qwen_results.json")
+    json_path = os.path.join(output_dir, "grounder_results.json")
     with open(json_path, "w") as f:
         json.dump(json_results, f, indent=2)
     logger.info("Saved raw results to %s", json_path)
@@ -304,15 +297,14 @@ def test_sam_segmenter(
     dataset_dir: str,
     output_dir: str,
     num_frames: int = 3,
-    qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
-    grounder_type: str = "qwen",
+    model_id: str = "nvidia/Cosmos-Reason2-8B",
 ) -> None:
     """Test SAM3 segmenter: run grounder first to get boxes, then SAM3 for masks.
 
     Loads grounder, gets bounding boxes, unloads grounder, loads SAM3, segments.
     This sequential loading fits both models on one GPU.
     """
-    from perception.grounder_factory import create_grounder
+    from perception.cosmos_grounder import CosmosGrounder
     from perception.sam_segmenter import SAMSegmenter
     from perception.visualize import (
         save_grounding_visualization,
@@ -330,8 +322,8 @@ def test_sam_segmenter(
     frame_indices = [idx for idx, _ in camera_frames[cameras[0]]]
 
     # --- Phase 1: Grounding ---
-    logger.info("=== Phase 1: %s Grounding ===", grounder_type)
-    grounder = create_grounder(grounder_type, model_id=qwen_model_id)
+    logger.info("=== Phase 1: Cosmos Grounding ===")
+    grounder = CosmosGrounder(model_id=model_id)
 
     grounding_results = {}  # {frame_idx: {cam: GroundingResult}}
     frame_images = {}       # {frame_idx: {cam: PIL.Image}}
@@ -352,7 +344,7 @@ def test_sam_segmenter(
             logger.info("  %s: %d objects", cam_short, n)
 
     grounder.unload()
-    logger.info("Qwen unloaded")
+    logger.info("Grounder unloaded")
 
     # --- Phase 2: SAM3 segmentation ---
     logger.info("=== Phase 2: SAM3 Segmentation ===")
@@ -447,12 +439,11 @@ def test_full_pipeline(
     dataset_dir: str,
     output_dir: str,
     num_frames: int = 3,
-    qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    model_id: str = "nvidia/Cosmos-Reason2-8B",
     observation_mode: str = "depth_only",
     depth_model_id: str = "depth-anything/DA3-BASE",
-    grounder_type: str = "qwen",
 ) -> None:
-    """Test the full grounding pipeline (Grounder → SAM3 → Depth)."""
+    """Test the full grounding pipeline (Cosmos → SAM3 → Depth)."""
     from perception.grounding_pipeline import GroundingPipeline
     from perception.visualize import save_full_pipeline_visualization
 
@@ -460,7 +451,7 @@ def test_full_pipeline(
 
     task = get_task_description(dataset_dir)
     logger.info("Task: '%s'", task)
-    logger.info("Grounder: %s (%s)", grounder_type, qwen_model_id)
+    logger.info("Cosmos model: %s", model_id)
     logger.info("Observation mode: %s", observation_mode)
     logger.info("Depth model: %s", depth_model_id)
 
@@ -468,8 +459,7 @@ def test_full_pipeline(
     cameras = sorted(camera_frames.keys())
 
     pipeline = GroundingPipeline(
-        grounder_type=grounder_type,
-        grounder_model_id=qwen_model_id,
+        cosmos_model_id=model_id,
         depth_model_id=depth_model_id,
         observation_mode=observation_mode,
     )
@@ -525,13 +515,12 @@ def test_tracking(
     dataset_dir: str,
     output_dir: str,
     episode_index: int = 0,
-    qwen_model_id: str = "Qwen/Qwen3-VL-8B-Instruct",
+    model_id: str = "nvidia/Cosmos-Reason2-8B",
     observation_mode: str = "depth_only",
     depth_model_id: str = "depth-anything/DA3-BASE",
     keyframe_interval: int = 30,
     max_frames: int | None = None,
     camera: str | None = None,
-    grounder_type: str = "qwen",
 ) -> None:
     """Test SAM3 Video tracking on one episode.
 
@@ -633,11 +622,9 @@ def test_tracking(
 
     # Run tracking pipeline
     pipeline = GroundingPipeline(
-        grounder_type=grounder_type,
-        grounder_model_id=qwen_model_id,
+        cosmos_model_id=model_id,
         depth_model_id=depth_model_id,
         observation_mode=observation_mode,
-        segmentation_mode="tracking",
     )
 
     logger.info("Running process_episode (%d frames, kf_interval=%d)...", len(frames), keyframe_interval)
@@ -661,7 +648,7 @@ def test_tracking(
         "camera": cam_short,
         "num_frames": len(results),
         "keyframe_interval": keyframe_interval,
-        "qwen_model_id": qwen_model_id,
+        "cosmos_model_id": model_id,
         "depth_model_id": depth_model_id,
         "observation_mode": observation_mode,
         "total_time_s": round(total_time, 1),
@@ -732,18 +719,13 @@ def main():
         default="outputs/perception_test",
     )
     parser.add_argument(
-        "--stage", type=str, default="qwen",
-        choices=["qwen", "sam", "depth", "full", "tracking"],
+        "--stage", type=str, default="grounder",
+        choices=["grounder", "sam", "depth", "full", "tracking"],
     )
     parser.add_argument("--num_frames", type=int, default=3)
     parser.add_argument(
-        "--grounder", type=str, default="qwen",
-        choices=["qwen", "cosmos"],
-        help="Grounder VLM: 'qwen' (Qwen3-VL) or 'cosmos' (Cosmos Reason 2)",
-    )
-    parser.add_argument(
-        "--model_id", type=str, default=None,
-        help="Grounder model ID (default: auto from --grounder)",
+        "--model_id", type=str, default="nvidia/Cosmos-Reason2-8B",
+        help="Cosmos Reason 2 model ID",
     )
     parser.add_argument(
         "--observation_mode", type=str, default="hybrid",
@@ -772,30 +754,24 @@ def main():
     )
     args = parser.parse_args()
 
-    # Resolve default model_id based on grounder type
-    if args.model_id is None:
-        args.model_id = DEFAULT_GROUNDER_MODELS[args.grounder]
-
     # Append timestamp subdirectory so each run is easy to find
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     args.output_dir = os.path.join(args.output_dir, f"{args.stage}_{timestamp}")
     logger.info("Output directory: %s", args.output_dir)
 
-    if args.stage == "qwen":
-        test_qwen_grounder(
+    if args.stage == "grounder":
+        test_grounder(
             dataset_dir=args.dataset_dir,
             output_dir=args.output_dir,
             num_frames=args.num_frames,
             model_id=args.model_id,
-            grounder_type=args.grounder,
         )
     elif args.stage == "sam":
         test_sam_segmenter(
             dataset_dir=args.dataset_dir,
             output_dir=args.output_dir,
             num_frames=args.num_frames,
-            qwen_model_id=args.model_id,
-            grounder_type=args.grounder,
+            model_id=args.model_id,
         )
     elif args.stage == "depth":
         test_depth_estimator(
@@ -809,23 +785,21 @@ def main():
             dataset_dir=args.dataset_dir,
             output_dir=args.output_dir,
             num_frames=args.num_frames,
-            qwen_model_id=args.model_id,
+            model_id=args.model_id,
             observation_mode=args.observation_mode,
             depth_model_id=args.depth_model_id,
-            grounder_type=args.grounder,
         )
     elif args.stage == "tracking":
         test_tracking(
             dataset_dir=args.dataset_dir,
             output_dir=args.output_dir,
             episode_index=args.episode,
-            qwen_model_id=args.model_id,
+            model_id=args.model_id,
             observation_mode=args.observation_mode,
             depth_model_id=args.depth_model_id,
             keyframe_interval=args.keyframe_interval,
             max_frames=args.max_frames,
             camera=args.camera,
-            grounder_type=args.grounder,
         )
 
 

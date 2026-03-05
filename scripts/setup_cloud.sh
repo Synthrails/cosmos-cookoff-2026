@@ -3,11 +3,13 @@
 #
 # Prerequisites:
 #   - A GCS service account key JSON file uploaded to the VM (or pass via env)
-#   - Set WANDB_API_KEY env var for logging
+#   - Set WANDB_API_KEY env var for logging (optional)
+#   - Set HF_TOKEN env var for downloading models from HuggingFace (e.g. pi0_base)
 #   - Upload your dataset to GCS beforehand (see README Step 4)
 #
 # Usage:
 #   export WANDB_API_KEY=...
+#   export HF_TOKEN=...
 #   bash setup_cloud.sh /path/to/gcs-service-account-key.json [dataset-name]
 #
 # Example:
@@ -71,7 +73,15 @@ pip install -q "peft>=0.17.0"
 pip install -q "lerobot @ git+https://github.com/huggingface/lerobot.git"
 pip install -q wandb scipy
 
-echo "=== [6/6] WandB login ==="
+echo "=== [6/7] HuggingFace login ==="
+if [ -n "$HF_TOKEN" ]; then
+    huggingface-cli login --token "$HF_TOKEN"
+else
+    echo "WARNING: HF_TOKEN not set. Run 'huggingface-cli login' manually."
+    echo "  Required to download gated models (e.g. lerobot/pi0_base)."
+fi
+
+echo "=== [7/7] WandB login ==="
 if [ -n "$WANDB_API_KEY" ]; then
     wandb login "$WANDB_API_KEY"
 else
@@ -94,14 +104,12 @@ if [ -n "$DATASET_NAME" ]; then
 fi
 echo "Venv auto-activates in new shells (including tmux)."
 echo ""
-echo "Start training in tmux:"
+echo "NOTE: Environment variables (WANDB_API_KEY, HF_TOKEN) do NOT carry"
+echo "into tmux sessions. Log in inside tmux before training:"
+echo ""
 echo "  tmux new -s train"
-echo "  python3 -m lerobot.scripts.lerobot_train \\"
-echo "      --policy.type=pi0 \\"
-echo "      --policy.pretrained_path=lerobot/pi0_base \\"
-echo "      --dataset.repo_id=${DATASET_NAME:-my-dataset} \\"
-echo "      --dataset.root=\$HOME/data/${DATASET_NAME:-my-dataset} \\"
-echo "      --output_dir=\$HOME/outputs/train_pi0 \\"
-echo "      ..."
+echo "  wandb login           # if not already logged in"
+echo "  huggingface-cli login  # if not already logged in"
+echo "  bash train_pi0.sh ~/data/${DATASET_NAME:-my-dataset}"
 echo ""
 echo "After disconnect, reattach with:  tmux attach -t train"

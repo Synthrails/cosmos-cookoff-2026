@@ -1,5 +1,5 @@
 """
-Full Grounding Pipeline: Chains Qwen3-VL → SAM3 → DA3 to produce
+Full Grounding Pipeline: Chains Cosmos Reason 2 → SAM3 → DA3 to produce
 a colorized masked depth image showing only task-relevant objects.
 
 This is the core perception pipeline that converts a raw RGB image + task
@@ -20,8 +20,7 @@ from PIL import Image
 from utils.device import get_device
 
 from perception.depth_estimator import DepthEstimator
-from perception.grounder_factory import create_grounder
-from perception.qwen_grounder import DetectedObject, GroundingResult
+from perception.cosmos_grounder import CosmosGrounder, DetectedObject, GroundingResult
 from perception.sam_segmenter import SAMSegmenter, SegmentationResult
 from perception.sam_tracker import SAMTracker
 
@@ -37,7 +36,7 @@ class GroundedObservation:
     raw_depth: np.ndarray               # [H, W] float32 full depth in meters
 
     # Intermediate results
-    grounding: GroundingResult          # Qwen bounding boxes
+    grounding: GroundingResult          # Grounder bounding boxes
     segmentation: SegmentationResult    # SAM3 masks
     objects: list[DetectedObject] = field(default_factory=list)
 
@@ -93,7 +92,7 @@ def colorize_depth(
 
 
 class GroundingPipeline:
-    """Chains Qwen3-VL → SAM3 → DA3 to produce grounded observations.
+    """Chains Cosmos Reason 2 → SAM3 → DA3 to produce grounded observations.
 
     Manages GPU memory by loading/unloading models sequentially.
 
@@ -107,8 +106,7 @@ class GroundingPipeline:
 
     def __init__(
         self,
-        grounder_type: str = "qwen",
-        grounder_model_id: str | None = None,
+        cosmos_model_id: str | None = None,
         sam_model_id: str = "facebook/sam3",
         depth_model_id: str = "depth-anything/DA3-BASE",
         device: str | None = None,
@@ -117,17 +115,13 @@ class GroundingPipeline:
         depth_vmax: float | None = None,
         keep_all_loaded: bool = False,
         observation_mode: str = "depth_only",
-        segmentation_mode: str = "per_frame",
         tracker_score_threshold: float = 0.3,
-        # Deprecated — kept for back-compat; prefer grounder_model_id
-        qwen_model_id: str | None = None,
     ):
         """Initialize pipeline configuration.
 
         Args:
-            grounder_type: ``"qwen"`` or ``"cosmos"``.
-            grounder_model_id: HuggingFace model ID for the grounder.
-                Defaults to the canonical ID for the chosen type.
+            cosmos_model_id: HuggingFace model ID for Cosmos Reason 2.
+                Defaults to ``"nvidia/Cosmos-Reason2-8B"``.
             sam_model_id: SAM3 model identifier.
             depth_model_id: Depth Anything 3 model identifier.
             device: Device for inference. None = auto-detect.
@@ -138,10 +132,7 @@ class GroundingPipeline:
                 If False, load/unload sequentially (fits on 24GB).
             observation_mode: "depth_only" (colorized masked depth) or
                 "hybrid" (side-by-side depth on left, RGB on right).
-            segmentation_mode: "per_frame" (SAM3 per image) or
-                "tracking" (SAM3 Video streaming).
             tracker_score_threshold: Min score for tracked masks.
-            qwen_model_id: Deprecated alias for *grounder_model_id*.
         """
         if observation_mode not in self.VALID_OBSERVATION_MODES:
             raise ValueError(
@@ -154,26 +145,23 @@ class GroundingPipeline:
         self.depth_vmax = depth_vmax
         self.keep_all_loaded = keep_all_loaded
         self.observation_mode = observation_mode
-        self.segmentation_mode = segmentation_mode
         self._tracker_score_threshold = tracker_score_threshold
 
-        self._grounder_type = grounder_type
-        # Back-compat: qwen_model_id overrides grounder_model_id when set
-        self._grounder_model_id = qwen_model_id or grounder_model_id
+        self._cosmos_model_id = cosmos_model_id
         self._sam_id = sam_model_id
         self._depth_id = depth_model_id
 
-        self._grounder: object | None = None
+        self._grounder: CosmosGrounder | None = None
         self._segmenter: SAMSegmenter | None = None
         self._depth_estimator: DepthEstimator | None = None
         self._tracker: SAMTracker | None = None
 
-    def _load_grounder(self):
+    def _load_grounder(self) -> CosmosGrounder:
         if self._grounder is None:
             kwargs: dict = {"device": self.device}
-            if self._grounder_model_id is not None:
-                kwargs["model_id"] = self._grounder_model_id
-            self._grounder = create_grounder(self._grounder_type, **kwargs)
+            if self._cosmos_model_id is not None:
+                kwargs["model_id"] = self._cosmos_model_id
+            self._grounder = CosmosGrounder(**kwargs)
         return self._grounder
 
     def _unload_grounder(self) -> None:
@@ -255,7 +243,7 @@ class GroundingPipeline:
         """Run the full grounding pipeline on a single image.
 
         Steps:
-            1. Qwen3-VL: image + instruction → bounding boxes
+            1. Cosmos Reason 2: image + instruction → bounding boxes
             2. SAM3: image + boxes → instance masks
             3. DA3: image → metric depth
             4. Apply masks to depth → masked depth
@@ -272,7 +260,7 @@ class GroundingPipeline:
         timings = {}
         h, w = image.height, image.width
 
-        # --- Step 1: Qwen grounding ---
+        # --- Step 1: Cosmos grounding ---
         t0 = time.time()
         grounder = self._load_grounder()
         grounding = grounder.ground(image, task_instruction)
@@ -393,97 +381,6 @@ class GroundingPipeline:
             timings=timings,
         )
 
-    def process_batch(
-        self,
-        images: list[Image.Image],
-        task_instruction: str,
-    ) -> list[GroundedObservation]:
-        """Process multiple images with model reuse.
-
-        Loads each model once, processes all images, then unloads.
-        More efficient than calling process() in a loop.
-
-        Args:
-            images: List of RGB PIL Images.
-            task_instruction: Shared task instruction.
-
-        Returns:
-            List of GroundedObservation, one per image.
-        """
-        # Phase 1: Ground all images with Qwen
-        grounder = self._load_grounder()
-        groundings = []
-        for i, img in enumerate(images):
-            img = img.convert("RGB")
-            grounding = grounder.ground(img, task_instruction)
-            groundings.append(grounding)
-            logger.info("Qwen [%d/%d]: %d objects", i + 1, len(images), len(grounding.objects))
-        if not self.keep_all_loaded:
-            self._unload_grounder()
-
-        # Phase 2: Segment all images with SAM3
-        segmenter = self._load_segmenter()
-        segmentations = []
-        for i, (img, grounding) in enumerate(zip(images, groundings)):
-            img = img.convert("RGB")
-            if grounding.success and grounding.objects:
-                seg = segmenter.segment(img, grounding.objects)
-            else:
-                h, w = img.height, img.width
-                seg = SegmentationResult(
-                    combined_mask=np.zeros((h, w), dtype=np.int32),
-                )
-            segmentations.append(seg)
-            logger.info("SAM3 [%d/%d]: %d masks", i + 1, len(images), len(seg.masks))
-        if not self.keep_all_loaded:
-            self._unload_segmenter()
-
-        # Phase 3: Estimate depth for all images
-        estimator = self._load_depth_estimator()
-        depths = []
-        for i, img in enumerate(images):
-            img = img.convert("RGB")
-            depth = estimator.estimate(img)
-            depths.append(depth)
-            logger.info("Depth [%d/%d]: range [%.2f, %.2f]m", i + 1, len(images), depth.min(), depth.max())
-        if not self.keep_all_loaded:
-            self._unload_depth_estimator()
-
-        # Phase 4: Combine
-        results = []
-        for img, grounding, seg, raw_depth in zip(images, groundings, segmentations, depths):
-            img = img.convert("RGB")
-            h, w = img.height, img.width
-
-            if seg.masks:
-                combined_mask = np.zeros((h, w), dtype=bool)
-                for seg_mask in seg.masks:
-                    combined_mask |= seg_mask.mask
-                masked_depth = raw_depth.copy()
-                masked_depth[~combined_mask] = 0.0
-            else:
-                masked_depth = raw_depth.copy()
-
-            grounded_depth = colorize_depth(
-                masked_depth,
-                colormap=self.depth_colormap,
-                vmin=self.depth_vmin,
-                vmax=self.depth_vmax,
-            )
-            grounded_depth = self.compose_observation(grounded_depth, img)
-
-            results.append(GroundedObservation(
-                grounded_depth=grounded_depth,
-                masked_depth_raw=masked_depth,
-                raw_depth=raw_depth,
-                grounding=grounding,
-                segmentation=seg,
-                objects=grounding.objects,
-                success=True,
-            ))
-
-        return results
-
     def process_episode(
         self,
         frames: list[Image.Image],
@@ -492,29 +389,24 @@ class GroundingPipeline:
         reset_on_object_change: bool = True,
         role_search_interval: int = 30,
     ) -> list[GroundedObservation]:
-        """Process an episode with configurable segmentation strategy.
+        """Process an episode using adaptive tracking.
 
-        When ``segmentation_mode`` is ``"tracking"``, uses an adaptive
-        streaming loop:
-            - Qwen + SAM3 PCS fire on frame 0
+        Uses an adaptive streaming loop:
+            - Cosmos + SAM3 PCS fire on frame 0
             - Re-fire on mask dropout (tracker loses objects)
             - Re-fire every ``role_search_interval`` frames while key
               roles (Effector, Target) have not yet been found
-            - Once both roles are found, only mask dropout triggers Qwen
+            - Once both roles are found, only mask dropout triggers Cosmos
             - SAM3 Tracker Video propagates masks between re-detections
             - DA3 depth estimated on all frames afterwards
-
-        When ``segmentation_mode`` is ``"per_frame"``, runs Qwen on
-        keyframes and SAM3 PCS on every frame (no tracking).
 
         Args:
             frames: List of RGB PIL Images for the episode.
             task_instruction: Natural language task description.
-            keyframe_interval: Re-run Qwen every N frames (per_frame
-                mode only). 0 = first frame only.
+            keyframe_interval: Unused (kept for API compatibility).
             reset_on_object_change: Unused (kept for API compatibility).
-            role_search_interval: (tracking mode) Re-run Qwen every N
-                frames while Effector or Target is missing. Default 30.
+            role_search_interval: Re-run Cosmos every N frames while
+                Effector or Target is missing. Default 30.
 
         Returns:
             List of GroundedObservation, one per frame.
@@ -522,131 +414,15 @@ class GroundingPipeline:
         if not frames:
             return []
 
-        n = len(frames)
         frames = [f.convert("RGB") for f in frames]
-        timings = {}
+        timings: dict[str, float] = {}
 
-        if self.segmentation_mode == "tracking":
-            return self._process_episode_tracking(
-                frames=frames,
-                task_instruction=task_instruction,
-                role_search_interval=role_search_interval,
-                timings=timings,
-            )
-
-        # ---------------------------------------------------------------
-        # Per-frame mode (no tracker)
-        # ---------------------------------------------------------------
-        if keyframe_interval <= 0:
-            keyframe_indices = [0]
-        else:
-            keyframe_indices = list(range(0, n, keyframe_interval))
-
-        logger.info(
-            "Episode (per_frame): %d frames, %d keyframes (interval=%d)",
-            n, len(keyframe_indices), keyframe_interval,
+        return self._process_episode_tracking(
+            frames=frames,
+            task_instruction=task_instruction,
+            role_search_interval=role_search_interval,
+            timings=timings,
         )
-
-        # Phase 1: Qwen on keyframes
-        t0 = time.time()
-        grounder = self._load_grounder()
-        keyframe_groundings: dict[int, GroundingResult] = {}
-        for ki in keyframe_indices:
-            grounding = grounder.ground(frames[ki], task_instruction)
-            keyframe_groundings[ki] = grounding
-            logger.info("Qwen keyframe %d: %d objects", ki, len(grounding.objects))
-        timings["qwen"] = time.time() - t0
-        if not self.keep_all_loaded:
-            self._unload_grounder()
-
-        first_grounding = keyframe_groundings[keyframe_indices[0]]
-        if not first_grounding.success or not first_grounding.objects:
-            logger.warning("First keyframe grounding failed, falling back to depth")
-            return self._fallback_episode_depth_only(frames, first_grounding, timings)
-
-        # Phase 2: SAM3 PCS on every frame
-        t0 = time.time()
-        segmenter = self._load_segmenter()
-        sorted_keyframes = sorted(keyframe_groundings.keys())
-        segmentations: list[SegmentationResult] = []
-        for i, frame in enumerate(frames):
-            grounding_ki = sorted_keyframes[0]
-            for ki in sorted_keyframes:
-                if ki <= i:
-                    grounding_ki = ki
-                else:
-                    break
-            gr = keyframe_groundings[grounding_ki]
-            objects = gr.objects if gr.success else []
-            if objects:
-                seg = segmenter.segment(frame, objects)
-            else:
-                h, w = frame.height, frame.width
-                seg = SegmentationResult(
-                    combined_mask=np.zeros((h, w), dtype=np.int32),
-                )
-            segmentations.append(seg)
-        timings["sam_pcs"] = time.time() - t0
-        if not self.keep_all_loaded:
-            self._unload_segmenter()
-
-        # Phase 3: Depth on all frames
-        t0 = time.time()
-        estimator = self._load_depth_estimator()
-        depths = []
-        for i, frame in enumerate(frames):
-            depth = estimator.estimate(frame)
-            depths.append(depth)
-            if (i + 1) % 100 == 0:
-                logger.info("Depth [%d/%d]", i + 1, n)
-        timings["depth"] = time.time() - t0
-        if not self.keep_all_loaded:
-            self._unload_depth_estimator()
-
-        # Phase 4: Combine
-        results = []
-        for i, (frame, seg, raw_depth) in enumerate(zip(frames, segmentations, depths)):
-            h, w = frame.height, frame.width
-            grounding_ki = sorted_keyframes[0]
-            for ki in sorted_keyframes:
-                if ki <= i:
-                    grounding_ki = ki
-                else:
-                    break
-            grounding = keyframe_groundings[grounding_ki]
-
-            if seg.masks:
-                combined_mask = np.zeros((h, w), dtype=bool)
-                for seg_mask in seg.masks:
-                    combined_mask |= seg_mask.mask
-                masked_depth = raw_depth.copy()
-                masked_depth[~combined_mask] = 0.0
-            else:
-                masked_depth = raw_depth.copy()
-
-            grounded_depth = colorize_depth(
-                masked_depth, colormap=self.depth_colormap,
-                vmin=self.depth_vmin, vmax=self.depth_vmax,
-            )
-            grounded_depth = self.compose_observation(grounded_depth, frame)
-
-            results.append(GroundedObservation(
-                grounded_depth=grounded_depth,
-                masked_depth_raw=masked_depth,
-                raw_depth=raw_depth,
-                grounding=grounding,
-                segmentation=seg,
-                objects=grounding.objects,
-                success=True,
-                timings=timings if i == 0 else {},
-            ))
-
-        timings["total"] = sum(v for v in timings.values())
-        logger.info(
-            "Episode complete: %d frames, timings: %s",
-            n, {k: f"{v:.1f}s" for k, v in timings.items()},
-        )
-        return results
 
     # ------------------------------------------------------------------
     # Tracking mode: adaptive streaming loop
@@ -659,13 +435,13 @@ class GroundingPipeline:
         role_search_interval: int,
         timings: dict[str, float],
     ) -> list[GroundedObservation]:
-        """Tracking mode with adaptive Qwen+PCS re-detection.
+        """Tracking mode with adaptive Cosmos+PCS re-detection.
 
-        Runs Qwen, PCS segmenter, and tracker co-resident in memory.
-        Re-detects (Qwen+PCS) on frame 0, when the tracker loses masks,
+        Runs Cosmos, PCS segmenter, and tracker co-resident in memory.
+        Re-detects (Cosmos+PCS) on frame 0, when the tracker loses masks,
         or every ``role_search_interval`` frames while Effector or Target
         has not yet been found.  Once both roles are detected, scheduled
-        re-detection stops and only mask dropout triggers Qwen.
+        re-detection stops and only mask dropout triggers Cosmos.
         """
         n = len(frames)
 
@@ -684,14 +460,14 @@ class GroundingPipeline:
         sorted_keyframes: list[int] = []
 
         expected_mask_count = 0
-        frames_since_last_qwen = 0
+        frames_since_last_detect = 0
         has_effector = False
         has_target = False
         session = None
-        qwen_calls = 0
+        detect_calls = 0
 
         # Per-component timing accumulators
-        total_qwen_time = 0.0
+        total_grounder_time = 0.0
         total_pcs_time = 0.0
         total_tracker_time = 0.0
         total_seed_time = 0.0
@@ -703,7 +479,7 @@ class GroundingPipeline:
             h, w = frame.height, frame.width
 
             if i == 0:
-                # Always run Qwen+PCS on first frame
+                # Always run Cosmos+PCS on first frame
                 need_redetect = True
             else:
                 # Track this frame, then check for re-detection triggers
@@ -720,22 +496,22 @@ class GroundingPipeline:
                     )
                     need_redetect = True
                 missing_roles = (not has_effector) or (not has_target)
-                if missing_roles and frames_since_last_qwen >= role_search_interval:
+                if missing_roles and frames_since_last_detect >= role_search_interval:
                     logger.info(
-                        "Frame %d: role search (%d frames since last Qwen, "
+                        "Frame %d: role search (%d frames since last Cosmos, "
                         "effector=%s target=%s)",
-                        i, frames_since_last_qwen, has_effector, has_target,
+                        i, frames_since_last_detect, has_effector, has_target,
                     )
                     need_redetect = True
 
             if need_redetect:
-                # Run Qwen grounding
-                t_qwen = time.time()
+                # Run Cosmos grounding
+                t_grounder = time.time()
                 grounding = grounder.ground(frame, task_instruction)
-                total_qwen_time += time.time() - t_qwen
+                total_grounder_time += time.time() - t_grounder
                 keyframe_groundings[i] = grounding
                 sorted_keyframes.append(i)
-                qwen_calls += 1
+                detect_calls += 1
 
                 objects = grounding.objects if grounding.success else []
 
@@ -762,7 +538,7 @@ class GroundingPipeline:
                 total_pcs_time += time.time() - t_pcs
 
                 logger.info(
-                    "Qwen+PCS frame %d: %d objects, %d masks",
+                    "Cosmos+PCS frame %d: %d objects, %d masks",
                     i, len(objects), len(seg.masks),
                 )
 
@@ -776,30 +552,30 @@ class GroundingPipeline:
                 total_seed_time += time.time() - t_seed
 
                 expected_mask_count = len(seg.masks)
-                frames_since_last_qwen = 0
+                frames_since_last_detect = 0
                 segmentations.append(seg)
             else:
                 # Use tracked result
-                frames_since_last_qwen += 1
+                frames_since_last_detect += 1
                 segmentations.append(result)
 
-        timings["qwen_pcs_tracking"] = time.time() - t0
-        timings["qwen"] = total_qwen_time
+        timings["cosmos_pcs_tracking"] = time.time() - t0
+        timings["cosmos"] = total_grounder_time
         timings["sam_pcs"] = total_pcs_time
         timings["sam_tracker"] = total_tracker_time
         timings["sam_seed"] = total_seed_time
-        n_tracked = n - qwen_calls
+        n_tracked = n - detect_calls
         logger.info(
-            "Adaptive tracking: %.1fs, %d Qwen calls over %d frames",
-            timings["qwen_pcs_tracking"], qwen_calls, n,
+            "Adaptive tracking: %.1fs, %d Cosmos calls over %d frames",
+            timings["cosmos_pcs_tracking"], detect_calls, n,
         )
         logger.info(
-            "  Qwen: %.1fs total (%.2fs/call, %d calls) | "
+            "  Cosmos: %.1fs total (%.2fs/call, %d calls) | "
             "SAM PCS: %.1fs total (%.2fs/call) | "
             "SAM Tracker: %.1fs total (%.3fs/frame, %d frames) | "
             "Seed: %.1fs total",
-            total_qwen_time, total_qwen_time / max(qwen_calls, 1), qwen_calls,
-            total_pcs_time, total_pcs_time / max(qwen_calls, 1),
+            total_grounder_time, total_grounder_time / max(detect_calls, 1), detect_calls,
+            total_pcs_time, total_pcs_time / max(detect_calls, 1),
             total_tracker_time, total_tracker_time / max(n_tracked, 1), n_tracked,
             total_seed_time,
         )
@@ -813,7 +589,7 @@ class GroundingPipeline:
         # Check that we got at least one successful grounding
         if not sorted_keyframes:
             first_grounding = GroundingResult(objects=[], success=False)
-            logger.warning("No successful Qwen groundings, falling back to depth-only")
+            logger.warning("No successful groundings, falling back to depth-only")
             return self._fallback_episode_depth_only(frames, first_grounding, timings)
 
         # --- Depth on all frames ---
@@ -871,8 +647,8 @@ class GroundingPipeline:
 
         timings["total"] = sum(v for v in timings.values())
         logger.info(
-            "Episode complete: %d frames, %d Qwen re-detections, timings: %s",
-            n, qwen_calls, {k: f"{v:.1f}s" for k, v in timings.items()},
+            "Episode complete: %d frames, %d Cosmos re-detections, timings: %s",
+            n, detect_calls, {k: f"{v:.1f}s" for k, v in timings.items()},
         )
         return results
 

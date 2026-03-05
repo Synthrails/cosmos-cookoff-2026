@@ -15,7 +15,7 @@ import matplotlib.colors as mcolors
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from perception.qwen_grounder import DetectedObject, GroundingResult
+from perception.cosmos_grounder import DetectedObject, GroundingResult
 
 # Color scheme by role (BGR for OpenCV, RGB for PIL)
 ROLE_COLORS_RGB = {
@@ -95,7 +95,7 @@ def save_grounding_visualization(
 
     Args:
         image: Original RGB PIL Image.
-        result: GroundingResult from the Qwen grounder.
+        result: GroundingResult from the grounder.
         output_path: Path to save the output image.
         title: Optional title for the figure.
 
@@ -113,7 +113,7 @@ def save_grounding_visualization(
     axes[0].axis("off")
 
     axes[1].imshow(np.array(boxed))
-    axes[1].set_title("Grounded (Qwen3-VL)", fontsize=12)
+    axes[1].set_title("Grounded (Cosmos Reason 2)", fontsize=12)
     axes[1].axis("off")
 
     # Add legend for roles

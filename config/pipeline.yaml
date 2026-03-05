@@ -30,15 +30,6 @@ grounder:
     ]
     ```
 
-qwen_grounder:
-  # "Qwen/Qwen3-VL-2B-Instruct" (faster, ~3s) or "Qwen/Qwen3-VL-8B-Instruct" (default, ~5s)
-  model_id: "Qwen/Qwen3-VL-8B-Instruct"
-  dtype: "bfloat16"
-  max_new_tokens: 1024
-  max_pixels: 589824  # 768*768
-  min_pixels: 65536   # 256*256
-  retry_on_failure: true
-
 sam_segmenter:
   model_id: "facebook/sam3"
   threshold: 0.5
@@ -53,8 +44,6 @@ cosmos_grounder:
   max_new_tokens: 4096
 
 pipeline:
-  # Grounder type: "qwen" or "cosmos"
-  grounder_type: "qwen"
   # Observation mode: "depth_only" (colorized masked depth) or "hybrid" (side-by-side depth + RGB)
   observation_mode: "hybrid"
   # Which camera to use for grounded observations
@@ -68,10 +57,8 @@ pipeline:
   # Output image size for grounded observations
   output_height: 480
   output_width: 640
-  # Segmentation mode: "per_frame" or "tracking"
-  segmentation_mode: "per_frame"
 
-# SAM3 Video tracking config (when segmentation_mode: "tracking")
+# SAM3 Video tracking config
 tracking:
   role_search_interval: 30       # Re-run Qwen every N frames while Effector/Target missing
   score_threshold: 0.3           # Tracking confidence threshold
