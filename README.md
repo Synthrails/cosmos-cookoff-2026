@@ -34,6 +34,128 @@ Robot policies trained on raw RGB overfit to visual appearance: small shifts in 
 
 ---
 
+## Evaluation Guide
+
+<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; color: #333;">
+  <thead>
+    <tr>
+      <th colspan="2" style="padding: 14px; border: 1px solid #ccc; background-color: #76b900; color: #000000; text-align: left; font-size: 1.05em;">Quality of Ideas — Application of Cosmos Reason</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; width: 30%; font-weight: bold;">Spatial reasoning backbone</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Cosmos Reason 2 uses chain-of-thought reasoning to identify objects by semantic role (effector, target, receptacle) (<a href="#architecture" style="color: #0066cc;">Architecture</a>)</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Industrial application</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Warehouse pick-and-place robotics, validated on physical hardware (<a href="https://openarm.dev/" style="color: #0066cc;">OpenArm</a> robot)</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Grounded perception</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Replaces brittle RGB with masked depth that captures only spatial structure (<a href="#challenges-why-grounding-matters" style="color: #0066cc;">Challenges</a>)</td>
+    </tr>
+  </tbody>
+</table>
+
+<br/>
+
+<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; color: #333;">
+  <thead>
+    <tr>
+      <th colspan="2" style="padding: 14px; border: 1px solid #ccc; background-color: #76b900; color: #000000; text-align: left; font-size: 1.05em;">Technical Implementation — Reproducibility &amp; Quality</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; width: 30%; font-weight: bold;">Reproducible workflow</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Step-by-step cross-linked sections: <a href="#environment-setup" style="color: #0066cc;">Setup</a> &#8594; <a href="#step-1-preprocess-dataset-grounding-pipeline" style="color: #0066cc;">Preprocess</a> &#8594; <a href="#step-3-train-pi-0-with-lora" style="color: #0066cc;">Train</a> &#8594; <a href="#pre-trained-checkpoint" style="color: #0066cc;">Inference</a></td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Toy dataset included</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">BridgeData V2 subset (~240 episodes, ~100 MB) with one-command download (<a href="#try-it-yourself-bridgedata-v2" style="color: #0066cc;">Try It Yourself</a>)</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Documentation</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Clear input/output docs with flag tables at each pipeline stage</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Benchmarks</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Flow matching loss, preprocessing speed, parameter efficiency (<a href="#results" style="color: #0066cc;">Results</a>)</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Pre-trained checkpoint</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Immediate inference without training (<a href="#pre-trained-checkpoint" style="color: #0066cc;">Pre-trained Checkpoint</a>)</td>
+    </tr>
+  </tbody>
+</table>
+
+<br/>
+
+<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; color: #333;">
+  <thead>
+    <tr>
+      <th colspan="2" style="padding: 14px; border: 1px solid #ccc; background-color: #76b900; color: #000000; text-align: left; font-size: 1.05em;">Design — User Experience</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; width: 30%; font-weight: bold;">Cross-linked navigation</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Setup, troubleshooting, and try-it-yourself sections reference each other</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Troubleshooting</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Comprehensive guides for macOS, LeRobot, and cloud training issues (<a href="#troubleshooting" style="color: #0066cc;">Troubleshooting</a>)</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Utility scripts</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Video reconstruction, grounding visualization, stats recomputation (<a href="#utilities" style="color: #0066cc;">Utilities</a>)</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Dual platform support</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">NVIDIA GPU (CUDA) and macOS (MPS) (<a href="#system-requirements" style="color: #0066cc;">System Requirements</a>)</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Dataset compatibility</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">LeRobot v2.0 and v3.0 format support</td>
+    </tr>
+  </tbody>
+</table>
+
+<br/>
+
+<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; color: #333;">
+  <thead>
+    <tr>
+      <th colspan="2" style="padding: 14px; border: 1px solid #ccc; background-color: #76b900; color: #000000; text-align: left; font-size: 1.05em;">Impact — Problem &amp; Vision</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; width: 30%; font-weight: bold;">Solves brittleness</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">RGB-trained robot policies fail under lighting, background, and texture variation</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Less training data</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Grounded depth representations generalize across environments</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Warehouse automation</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Addresses labor shortages in logistics and manufacturing</td>
+    </tr>
+    <tr>
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Safer collaboration</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Spatial understanding over pixel matching enables predictable human-robot behavior</td>
+    </tr>
+    <tr style="background-color: #f9f9f9; color: #000;">
+      <td style="padding: 10px 14px; border: 1px solid #ccc; font-weight: bold;">Fully open-source</td>
+      <td style="padding: 10px 14px; border: 1px solid #ccc;">Pipeline and hardware (<a href="https://openarm.dev/" style="color: #0066cc;">OpenArm</a>) for community adoption</td>
+    </tr>
+  </tbody>
+</table>
+
+---
+
 ## Challenges: Why Grounding Matters
 
 Standard Vision-Language-Action (VLA) policies trained on raw RGB images learn to associate **pixel appearance** with actions. This makes them brittle:
