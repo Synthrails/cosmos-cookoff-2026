@@ -26,6 +26,10 @@ Depth-Anything-3/
 *.npz
 *.bin
 
+# Exception: include pre-trained LoRA checkpoint
+!pretrained/
+!pretrained/**
+
 # Experiment tracking
 wandb/
 

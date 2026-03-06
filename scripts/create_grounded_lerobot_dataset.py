@@ -31,7 +31,7 @@ from PIL import Image
 from tqdm import tqdm
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-IMG_H, IMG_W = 480, 640
+IMG_H, IMG_W = None, None  # detected from first successful grounded image
 
 
 def load_tasks(dataset_dir: Path) -> dict[int, str]:
@@ -89,7 +89,7 @@ def get_grounded_image(
 
     try:
         img = np.array(Image.open(png_path).convert("RGB"))
-        if img.shape == (IMG_H, IMG_W, 3):
+        if img.ndim == 3 and img.shape[2] == 3:
             return img
         return None
     except (OSError, ValueError):
@@ -179,7 +179,21 @@ def main():
     num_state = len(np.array(states[0], dtype=np.float32)[joint_slice])
     num_action = len(np.array(actions[0], dtype=np.float32))
 
+    # Detect image dimensions from first successful grounded image
+    global IMG_H, IMG_W
+    for idx in global_indices:
+        for cam in cameras:
+            img = get_grounded_image(idx, cam, grounded_dir)
+            if img is not None:
+                IMG_H, IMG_W = img.shape[0], img.shape[1]
+                break
+        if IMG_H is not None:
+            break
+    if IMG_H is None:
+        raise RuntimeError("No successfully grounded images found — cannot determine image dimensions")
+
     print(f"\n  Cameras: {cameras}")
+    print(f"  Image size: {IMG_H}x{IMG_W}")
     print(f"  State dim: {num_state}, Action dim: {num_action}")
 
     # Define features

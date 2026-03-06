@@ -41,9 +41,11 @@ python -m lerobot.scripts.lerobot_train \
     --dataset.root="${DATASET_DIR}" \
     --output_dir="${OUTPUT_DIR}" \
     --batch_size=8 \
-    --steps=10000 \
+    --steps=20000 \
     --save_freq=2000 \
     --log_freq=100 \
     --wandb.enable=true \
     --peft.method_type=LORA \
-    --peft.target_modules='["q_proj","k_proj","v_proj","o_proj"]'
+    --peft.target_modules='["q_proj","k_proj","v_proj","o_proj"]' \
+    #--resume=true \
+    #--config_path="./outputs/train_pi0_lora/checkpoints/last/pretrained_model/train_config.json"

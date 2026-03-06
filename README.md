@@ -29,8 +29,7 @@ Robot policies trained on raw RGB overfit to visual appearance: small shifts in 
 
 ## Demo
 
-<!-- TODO: Replace with actual demo video/GIF -->
-*[Demo video: pipeline running on warehouse pick-and-place task, showing grounded observations and robot execution]*
+<iframe width="560" height="315" src="https://www.youtube.com/embed/2whA6Fc7EL8?si=9ITjBkjaDAVd1htu" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 
 ---
 
@@ -566,6 +565,25 @@ training:
 ---
 
 ## Results
+
+### Evaluation: Baseline vs. Grounded Policy
+
+10 runs per model. The apple is placed randomly across a 3x3 grid (one placement per cell, plus an extra in the top-left corner).
+
+| Model | Grasped (G) | Picked Up (P) | Damaged (D) | Knocked off Table (KO) |
+| :--- | :---: | :---: | :---: | :---: |
+| **pi0 (baseline)** | 0% | 0% | 90% | 20% |
+| **Ours (grounded)** | 10% | 20% | 0% | 0% |
+
+> **Key:**
+> - **Grasped** — Robot grasped the apple but failed to pick it up
+> - **Picked Up** — Robot grasped and lifted the apple but failed to place it in the tray
+> - **Damaged** — Robot damaged the apple during the attempt
+> - **Knocked off Table** — Robot knocked the apple off the table
+
+The baseline pi0 policy never successfully grasps the object and damages it in 90% of attempts — characteristic of RGB-trained policies that overfit to visual appearance and produce erratic motions under novel placements. The grounded policy achieves 30% manipulation progress (grasp or pick-up) with zero damage and zero knock-offs, demonstrating that spatial grounding produces safer, more controlled behavior.
+
+### Training Metrics
 
 | Metric | Value |
 |--------|-------|
