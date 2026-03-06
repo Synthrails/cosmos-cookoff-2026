@@ -29,8 +29,7 @@ Robot policies trained on raw RGB overfit to visual appearance: small shifts in 
 
 ## Demo
 
-<iframe width="560" height="315" src="https://www.youtube.com/embed/2whA6Fc7EL8?si=9ITjBkjaDAVd1htu" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
-
+[![FactoryLens Demo](https://img.youtube.com/vi/2whA6Fc7EL8/0.jpg)](https://www.youtube.com/watch?v=2whA6Fc7EL8)
 ---
 
 ## Evaluation Guide
